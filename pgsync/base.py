@@ -1226,7 +1226,7 @@ class Base(object):
         if type_.lower() in self.CHAR_TYPES:
             value = value.lstrip("'").rstrip("'")
         if type_.lower() == "boolean":
-            value = bool(value)
+            value = value.lower() != "false"
         if type_.lower() in self.FLOAT_TYPES:
             try:
                 value = float(value)
