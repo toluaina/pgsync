@@ -1210,6 +1210,37 @@ class TestBaseAdditional:
         reason="Skipped because IS_MYSQL_COMPAT env var is set",
     )
     @pytest.mark.usefixtures("table_creator")
+    def test_parse_value_boolean_false(self, connection):
+        """Test parse_value with boolean false."""
+        pg_base = Base(connection.engine.url.database)
+        result = pg_base.parse_value("boolean", "false")
+        assert result is False
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.usefixtures("table_creator")
+    def test_parse_logical_slot_boolean(self, connection):
+        """Test parse_logical_slot keeps false and true apart."""
+        pg_base = Base(connection.engine.url.database)
+        row = (
+            "table public.book: UPDATE: id[integer]:1 "
+            "active[boolean]:false sold[boolean]:true hidden[boolean]:false"
+        )
+        payload = pg_base.parse_logical_slot(row)
+        assert payload.data == {
+            "id": 1,
+            "active": False,
+            "sold": True,
+            "hidden": False,
+        }
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.usefixtures("table_creator")
     def test_parse_value_bigint(self, connection):
         """Test parse_value with bigint type."""
         pg_base = Base(connection.engine.url.database)
