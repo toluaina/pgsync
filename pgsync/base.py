@@ -1266,12 +1266,7 @@ class Base(object):
         # including trailing space below is deliberate
         suffix: str = f"{row[span[1]:]} "
 
-        if "old-key" in suffix and "new-tuple" in suffix:
-            # this can only be an UPDATE operation
-            if payload.tg_op != UPDATE:
-                msg = f"Unknown {payload.tg_op} operation for row: {row}"
-                raise LogicalSlotParseError(msg)
-
+        if payload.tg_op == UPDATE and suffix.startswith(" old-key:"):
             i: int = suffix.find("old-key:")
             if i > -1:
                 j: int = suffix.find("new-tuple:")
