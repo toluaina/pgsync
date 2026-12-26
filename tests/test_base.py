@@ -1199,6 +1199,28 @@ class TestBaseAdditional:
         reason="Skipped because IS_MYSQL_COMPAT env var is set",
     )
     @pytest.mark.usefixtures("table_creator")
+    def test_parse_logical_slot_single_quotes(self, connection):
+        """Test parse_logical_slot reads text with single quotes as stored."""
+        pg_base = Base(connection.engine.url.database)
+        row = (
+            "table public.author: UPDATE: old-key: name[text]:'O''Brien' "
+            "new-tuple: name[text]:'''D''Arcy''' "
+            "code[character varying]:'null' empty[text]:'' bio[text]:null"
+        )
+        payload = pg_base.parse_logical_slot(row)
+        assert payload.old == {"name": "O'Brien"}
+        assert payload.new == {
+            "name": "'D'Arcy'",
+            "code": "null",
+            "empty": "",
+            "bio": None,
+        }
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.usefixtures("table_creator")
     def test_parse_value_boolean_true(self, connection):
         """Test parse_value with boolean true."""
         pg_base = Base(connection.engine.url.database)

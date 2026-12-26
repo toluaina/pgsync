@@ -7,6 +7,7 @@ Unreleased
 ----------
 
 * Preserve spaces and reserved characters in database, search, and Redis connection URL usernames and passwords.
+* WAL mode: read text with a single quote, such as ``O'Brien``, in a slot row as it is stored. Before, the quote was doubled, so a document with such a key was not updated or deleted.
 * Find the root document of a changed child row more reliably:
 
   - Sync a child row that moves to a different parent. Both the old and the new root documents change.

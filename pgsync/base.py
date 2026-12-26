@@ -1223,8 +1223,9 @@ class Base(object):
                 value = int(value)
             except ValueError:
                 raise
-        if type_.lower() in self.CHAR_TYPES:
-            value = value.lstrip("'").rstrip("'")
+        if type_.lower() in self.CHAR_TYPES and value.startswith("'"):
+            # drop the enclosing quotes, a quote in the value is doubled
+            value = value[1:-1].replace("''", "'")
         if type_.lower() == "boolean":
             value = bool(value)
         if type_.lower() in self.FLOAT_TYPES:
