@@ -1241,6 +1241,29 @@ class TestBaseAdditional:
         reason="Skipped because IS_MYSQL_COMPAT env var is set",
     )
     @pytest.mark.usefixtures("table_creator")
+    def test_parse_logical_slot_old_key(self, connection):
+        """Test parse_logical_slot keeps the old and the new row apart.
+
+        PostgreSQL writes this format if a key changes, or if the table has
+        REPLICA IDENTITY FULL.
+        """
+        pg_base = Base(connection.engine.url.database)
+        row = (
+            "table public.book: UPDATE: "
+            "old-key: id[integer]:1 active[boolean]:true "
+            "new-tuple: id[integer]:1 active[boolean]:false "
+            "hidden[boolean]:null"
+        )
+        payload = pg_base.parse_logical_slot(row)
+        assert payload.tg_op == "UPDATE"
+        assert payload.old == {"id": 1, "active": True}
+        assert payload.new == {"id": 1, "active": False, "hidden": None}
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.usefixtures("table_creator")
     def test_parse_value_bigint(self, connection):
         """Test parse_value with bigint type."""
         pg_base = Base(connection.engine.url.database)
