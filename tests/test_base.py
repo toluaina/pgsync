@@ -757,6 +757,51 @@ class TestBase(object):
         assert payload.table == "book"
         assert payload.tg_op == "UPDATE"
 
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.parametrize(
+        "row, old, new",
+        [
+            (
+                "INSERT: id[integer]:1 body[text]:'an old-key and a new-tuple'",
+                {},
+                {"id": 1, "body": "an old-key and a new-tuple"},
+            ),
+            (
+                "UPDATE: id[integer]:1 body[text]:'an old-key and a new-tuple'",
+                {},
+                {"id": 1, "body": "an old-key and a new-tuple"},
+            ),
+            (
+                "UPDATE: id[integer]:1 body[text]:'old-key: a new-tuple: b'",
+                {},
+                {"id": 1, "body": "old-key: a new-tuple: b"},
+            ),
+            (
+                "UPDATE: old-key: id[integer]:1 new-tuple: id[integer]:2 "
+                "body[text]:'an old-key and a new-tuple'",
+                {"id": 1},
+                {"id": 2, "body": "an old-key and a new-tuple"},
+            ),
+            (
+                "DELETE: id[integer]:1 body[text]:'an old-key and a new-tuple'",
+                {},
+                {"id": 1, "body": "an old-key and a new-tuple"},
+            ),
+        ],
+    )
+    def test_parse_logical_slot_with_markers_in_values(
+        self, connection, row, old, new
+    ):
+        """The words old-key and new-tuple in a value are not markers."""
+        pg_base = Base(connection.engine.url.database)
+        payload = pg_base.parse_logical_slot(f"table public.comment: {row}")
+        assert payload.tg_op == row.split(":")[0]
+        assert payload.old == old
+        assert payload.new == new
+
     def test_fetchone(self, connection):
         pg_base = Base(connection.engine.url.database, verbose=True)
         with patch("pgsync.base.compiled_query") as mock_compiled_query:
