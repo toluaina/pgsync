@@ -259,6 +259,8 @@ PGSync transforms this into search-ready documents:
 
 PGSync supports built-in transforms to modify field values before indexing. Transforms are applied in order: `replace` → `rename` → `concat`.
 
+For a `completion` field in `transform.mapping`, put [`contexts`](https://www.elastic.co/guide/en/elasticsearch/reference/8.17/search-suggesters.html#context-suggester) alongside `type`. For example, `"contexts": [{"name": "user", "type": "category", "path": "user_id"}]` uses the document's `user_id` as a suggestion context.
+
 ### Replace
 
 Find and replace substrings within field values:

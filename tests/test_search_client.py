@@ -786,6 +786,27 @@ class TestSearchClientErrorPaths:
         with pytest.raises(RuntimeError, match="unavailable"):
             client._create_setting("books", MagicMock(), mapping={"title": {}})
 
+    def test_build_mapping_preserves_completion_contexts(self):
+        client = object.__new__(SearchClient)
+        client.major_version = 8
+        client.is_opensearch = False
+        field = {
+            "type": "completion",
+            "contexts": [
+                {"name": "user", "type": "category", "path": "user_id"}
+            ],
+        }
+        node = SimpleNamespace(
+            transform={"mapping": {"title__suggest": field}},
+            _mapping={},
+            parent=None,
+        )
+        tree = SimpleNamespace(root=node, traverse_post_order=lambda: [node])
+
+        assert client._build_mapping(tree) == {
+            "mappings": {"properties": {"title__suggest": field}}
+        }
+
     def test_build_mapping_adds_parameters_to_legacy_nested_mapping(self):
         client = object.__new__(SearchClient)
         client.major_version = 6

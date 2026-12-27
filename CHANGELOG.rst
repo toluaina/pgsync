@@ -6,6 +6,7 @@ Changelog
 Unreleased
 ----------
 
+* Pass ``contexts`` through to the search backend so completion fields can use context suggestions.
 * Preserve spaces and reserved characters in database, search, and Redis connection URL usernames and passwords.
 * WAL mode: read a boolean ``false`` in a slot row as ``False``. Before, it was read as ``True``, which gave a wrong filter when a key column is boolean.
 * Find the root document of a changed child row more reliably:

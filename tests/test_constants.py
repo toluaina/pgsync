@@ -379,6 +379,7 @@ class TestConstants(object):
                 "analyzer",
                 "boost",
                 "coerce",
+                "contexts",
                 "copy_to",
                 "default_metric",
                 "dimension",
