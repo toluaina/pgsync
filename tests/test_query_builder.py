@@ -813,6 +813,63 @@ class TestQueryBuilder(object):
             1 if table == "book_author" else 0
         )
 
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("filtered", [True, False])
+    def test_through_subquery_pairs_the_parent_row(
+        self, connection, nested, filtered
+    ):
+        """The subquery reads only the through rows of the parent row.
+
+        A full sync of a through table below the root does not pair them,
+        because one GROUP BY over the whole table is cheaper there.
+        """
+        pg_base = Base(connection.engine.url.database)
+        nodes = {
+            "table": "book",
+            "schema": self.schema,
+            "columns": ["isbn"],
+            "children": [
+                {
+                    "table": "author",
+                    "schema": self.schema,
+                    "columns": ["id", "name"],
+                    "relationship": {
+                        "variant": "object",
+                        "type": "one_to_many",
+                        "through_tables": ["book_author"],
+                    },
+                }
+            ],
+        }
+        filters = {"book": [{"isbn": "001"}, {"isbn": "002"}]}
+        if nested:
+            nodes["relationship"] = {
+                "variant": "object",
+                "type": "one_to_many",
+            }
+            nodes = {
+                "table": "publisher",
+                "schema": self.schema,
+                "columns": ["id"],
+                "children": [nodes],
+            }
+            filters = {"publisher": [{"id": 1}, {"id": 2}]}
+        tree = Tree(pg_base.models, nodes=nodes, database="testdb")
+        query_builder = QueryBuilder()
+        for node in tree.traverse_post_order():
+            query_builder.build_queries(
+                node, filters=filters if filtered else None
+            )
+        node = tree.get_node("author", self.schema)
+        sql = str(node._subquery.element)
+        assert ("book_author_1.book_isbn = book_1.isbn" in sql) is (
+            nested or filtered
+        )
+
     @pytest.mark.parametrize("mysql", [True, False])
     def test_root_keys_are_json(self, connection, mysql):
         """The root keys column is JSON, so MySQL gives a list for _meta.

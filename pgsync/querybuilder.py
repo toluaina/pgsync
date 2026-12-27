@@ -581,7 +581,9 @@ class QueryBuilder(threading.local):
                 isouter=self.isouter,
             )
 
-    def _through(self, node: Node) -> None:  # noqa: C901
+    def _through(  # noqa: C901
+        self, node: Node, correlate: bool = False
+    ) -> None:
         through: Node = node.relationship.throughs[0]
         # base: fks from through -> node
         base = self.get_foreign_keys(through, node)
@@ -828,6 +830,28 @@ class QueryBuilder(threading.local):
 
         node._subquery = inner_subquery.select_from(from_obj)
 
+        # Pair the through rows with the parent row, as _non_through does.
+        # Without it, the GROUP BY covers the whole through table.
+        # A MySQL subquery is not LATERAL, see above.
+        if correlate and not IS_MYSQL_COMPAT:
+            op = sa.and_
+            if node.table == node.parent.table:
+                op = sa.or_
+            node._subquery = node._subquery.where(
+                op(
+                    *[
+                        through.model.c[left] == node.parent.model.c[right]
+                        for left, right in zip(
+                            foreign_keys[through.name],
+                            self._get_column_foreign_keys(
+                                node.parent.model.columns,
+                                foreign_keys,
+                            ),
+                        )
+                    ]
+                )
+            )
+
         # NB do not apply filters to the child node as they are applied to the parent
         # if node._filters:
         #     node._subquery = node._subquery.where(sa.and_(*node._filters))
@@ -1033,6 +1057,12 @@ class QueryBuilder(threading.local):
         else:
             # 2) subquery: these are for children creating their own columns
             if node.relationship.throughs:
-                self._through(node)
+                # A full sync reads every root row, so one GROUP BY over the
+                # whole through table is cheaper than one lookup per row. A
+                # nested subquery runs once per parent row in both cases.
+                self._through(
+                    node,
+                    correlate=bool(filters) or not node.parent.is_root,
+                )
             else:
                 self._non_through(node)
