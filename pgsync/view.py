@@ -12,6 +12,7 @@ from sqlalchemy.schema import DDLElement
 from sqlalchemy.sql.selectable import Select
 
 from .constants import DEFAULT_SCHEMA, MATERIALIZED_VIEW
+from .utils import qualified_name
 
 logger = logging.getLogger(__name__)
 
@@ -392,7 +393,7 @@ def create_view(
             columns,
         ) in fetchall(
             sa.select("*").select_from(
-                sa.text(f"{schema}.{MATERIALIZED_VIEW}")
+                sa.text(qualified_name(schema, MATERIALIZED_VIEW))
             )
         ):
             rows.setdefault(
@@ -539,7 +540,7 @@ def create_view(
         isolation_level="AUTOCOMMIT"
     ) as conn:
         conn.execute(CreateView(schema, MATERIALIZED_VIEW, statement))
-        conn.execute(DropIndex("_idx"))
+        conn.execute(DropIndex(qualified_name(schema, "_idx")))
         conn.execute(
             CreateIndex(
                 "_idx",
