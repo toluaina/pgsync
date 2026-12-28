@@ -43,6 +43,7 @@ from .constants import (
     DELETE,
     INSERT,
     JSONB_OPERATORS,
+    LOGICAL_SLOT_PREFIX,
     MATERIALIZED_VIEW,
     MATERIALIZED_VIEW_COLUMNS,
     META,
@@ -575,6 +576,21 @@ class Sync(Base, metaclass=Singleton):
         )
         sys.stdout.flush()
 
+    def _parse_slot_row(self, row: str) -> Payload:
+        """Parse a slot row, with its values only if its table is indexed.
+
+        The slot has the changes of every table in the database, and
+        _payloads skips the tables that are not in the schema. Reading
+        their values is wasted work, and costly for a long one.
+        """
+        match: t.Optional[re.Match] = LOGICAL_SLOT_PREFIX.search(row)
+        if match and (
+            match["table"] not in self.tree.tables
+            or match["schema"] not in self.tree.schemas
+        ):
+            return Payload(**match.groupdict())
+        return self.parse_logical_slot(row)
+
     def logical_slot_changes(
         self,
         txmin: t.Optional[int] = None,
@@ -665,7 +681,7 @@ class Sync(Base, metaclass=Singleton):
                     ):
                         continue
                     try:
-                        payload: Payload = self.parse_logical_slot(row.data)
+                        payload: Payload = self._parse_slot_row(row.data)
                     except Exception:
                         logger.exception(f"Error parsing row: {row.data}")
                         raise
@@ -2611,7 +2627,7 @@ class Sync(Base, metaclass=Singleton):
 
         # Not BEGIN/COMMIT -> row change
         try:
-            payload: Payload = self.parse_logical_slot(raw)
+            payload: Payload = self._parse_slot_row(raw)
         except Exception:
             logger.exception(f"Error parsing row: {raw}")
             raise

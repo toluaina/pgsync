@@ -358,6 +358,24 @@ class TestSync(object):
         assert insert in parsed_rows
 
     @patch("pgsync.sync.SearchClient.bulk")
+    def test_logical_slot_changes_skips_values_of_unindexed_table(
+        self, mock_bulk, sync
+    ):
+        """Only the rows of tables in the schema reach parse_logical_slot."""
+        book: str = "table public.book: INSERT: isbn[character varying]:'888'"
+        audit: str = "table public.audit: INSERT: body[text]:'long'"
+        with patch("pgsync.sync.Sync.logical_slot_peek_changes") as mock_peek:
+            mock_peek.side_effect = [[ROW(audit, 1234), ROW(book, 1234)], []]
+            with patch("pgsync.sync.Sync.logical_slot_get_changes"):
+                with patch(
+                    "pgsync.sync.Sync.parse_logical_slot",
+                    wraps=sync.parse_logical_slot,
+                ) as spy_parse:
+                    sync.logical_slot_changes()
+
+        assert [c.args[0] for c in spy_parse.call_args_list] == [book]
+
+    @patch("pgsync.sync.SearchClient.bulk")
     @patch("pgsync.sync.logger")
     def test_logical_slot_changes_lsn_cursor(
         self, mock_logger, mock_bulk, sync
@@ -2838,6 +2856,53 @@ class TestWALStreaming:
 
         # Should not add to buffer
         assert len(sync._buffer) == 0
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "INSERT: id[integer]:1 body[text]:'long'",
+            "UPDATE: old-key: id[integer]:1 new-tuple: id[integer]:2",
+            "DELETE: id[integer]:1",
+        ],
+    )
+    def test_consume_skips_values_of_unindexed_table(self, operation, sync):
+        """Test consume reads no values of a table outside the schema.
+
+        The event itself stays in the buffer, so it is counted and shown in
+        the monitor, and _payloads yields nothing for it.
+        """
+        message = Mock()
+        message.payload = f'table public."Audit Log": {operation}'
+        message.data_start = "0/12345"
+        message.cursor = Mock()
+
+        sync._buffer = []
+        with patch.object(sync, "parse_logical_slot") as mock_parse:
+            sync.consume(message)
+            mock_parse.assert_not_called()
+
+        [payload] = sync._buffer
+        assert payload.schema == "public"
+        assert payload.table == "Audit Log"
+        assert payload.tg_op == operation.split(":")[0]
+        assert payload.data == {}
+        assert sync._buffer_last_lsn == "0/12345"
+        assert list(sync._payloads([payload])) == []
+
+    @pytest.mark.parametrize("table", ["book", "publisher"])
+    def test_consume_parses_values_of_indexed_table(self, table, sync):
+        """Test consume parses the root table and the child tables."""
+        message = Mock()
+        message.payload = f"table public.{table}: INSERT: id[integer]:1"
+        message.data_start = "0/12345"
+        message.cursor = Mock()
+
+        sync._buffer = []
+        sync.consume(message)
+
+        [payload] = sync._buffer
+        assert payload.table == table
+        assert payload.new == {"id": 1}
 
     @patch("pgsync.sync.logger")
     def test_consume_flushes_on_chunk_size(self, mock_logger, sync):
