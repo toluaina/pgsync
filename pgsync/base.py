@@ -1593,10 +1593,11 @@ def _pg_connect_config(
 
     # An application_name in the URL wins. It goes in connect_args too,
     # because the replication connection does not read the URL query.
-    app_name = (
+    # PostgreSQL only: the MySQL driver refuses an unknown argument.
+    app_name: str = (
         make_url(url).query.get("application_name") or PG_APPLICATION_NAME
     )
-    if app_name:
+    if app_name and not IS_MYSQL_COMPAT:
         connect_args["application_name"] = app_name
 
     return url, connect_args

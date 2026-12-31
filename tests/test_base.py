@@ -2206,3 +2206,22 @@ def test_pg_connections_are_named_by_pg_application_name():
         database="books", url="postgresql://u:application_name@h/books"
     )
     assert args["application_name"] == "pgsync"
+
+
+def test_mysql_connections_get_no_application_name():
+    """The MySQL driver refuses an unknown connect argument, so a MySQL or
+    MariaDB connection must not get application_name. This test runs in
+    the PostgreSQL jobs too."""
+    from pgsync import base as base_module
+
+    with patch.object(base_module, "IS_MYSQL_COMPAT", True):
+        _, args = base_module._pg_connect_config(
+            database="books", url="mysql+pymysql://u@h/books"
+        )
+        assert "application_name" not in args
+        _, args = base_module._pg_connect_config(
+            database="books",
+            url="mysql+pymysql://u@h/books?application_name=x",
+        )
+        # connect_args only; pymysql still refuses this name in the URL query
+        assert "application_name" not in args
