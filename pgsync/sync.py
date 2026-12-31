@@ -38,7 +38,14 @@ from pgsync.settings import IS_MYSQL_COMPAT
 from . import __version__
 from . import monitor as monitor_view
 from . import settings
-from .base import Base, epoch_extended_xid, interruptible_queries, Payload
+from .base import (
+    Base,
+    epoch_extended_xid,
+    int_to_lsn,
+    interruptible_queries,
+    lsn_to_int,
+    Payload,
+)
 from .constants import (
     DELETE,
     INSERT,
@@ -57,6 +64,7 @@ from .exc import (
     InvalidTGOPError,
     PrimaryKeyNotFoundError,
     RDSError,
+    ReplicationSlotError,
     SchemaError,
 )
 from .node import Node, Tree
@@ -584,116 +592,112 @@ class Sync(Base, metaclass=Singleton):
         checkpoint: t.Optional[int] = None,
     ) -> None:
         """
-        Stream through the slot in pages of logical_slot_chunk_size,
-        grouping consecutive rows with the same (tg_op, table).
+        Index every change in the slot up to upto_lsn, in bounded WAL
+        ranges, and advance the slot after each range.
 
-        The slot is treated as an LSN-ordered cursor: every change up to
-        upto_lsn is indexed and then consumed in a single pass, with no
-        transaction id filtering. Since consuming the slot discards
-        entries permanently, an entry must never be consumed without
-        having been indexed first; sharing one LSN bound between the
-        peek (index) and get (consume) phases guarantees that. A crash
-        between the two phases replays the same entries on the next run,
-        which is idempotent (at-least-once).
+        A read of the slot (PG_LOGICAL_SLOT_PEEK_CHANGES) writes its whole
+        decoded result to temp files before it returns a row, so LIMIT and
+        OFFSET do not limit the disk, and each page decodes everything
+        again. So each read covers a WAL range instead, through one
+        server side cursor in pages of logical_slot_chunk_size rows. After
+        a range is indexed, the slot is advanced to its end: a crash then
+        repeats at most one range (at least once), never loses a change.
 
-        txmin/txmax no longer filter the slot. They are retained to
-        advance the transaction id checkpoint used by the forward-pass
-        table scan, which has no LSN equivalent (rows only record xmin).
+        A read decodes from restart_lsn, which stays at the start of the
+        oldest open transaction (and moves only about every 15 s). So a
+        range is at least the WAL from restart_lsn to the slot, up to 8 times
+        LOGICAL_SLOT_CHUNK_BYTES: a large bulk insert is then not decoded
+        again for each range. A transaction is always decoded whole, so
+        one very large transaction can need more temp disk than a range.
+        Rarely, one transaction comes out in two ranges, back to back,
+        which is harmless.
 
-        Here, we are grouping all rows of the same table and tg_op
-        and processing them as a group in bulk.
-        This is more efficient.
-        e.g [
-            {'tg_op': INSERT, 'table': A, ...},
-            {'tg_op': INSERT, 'table': A, ...},
-            {'tg_op': INSERT, 'table': A, ...},
-            {'tg_op': DELETE, 'table': A, ...},
-            {'tg_op': DELETE, 'table': A, ...},
-            {'tg_op': INSERT, 'table': A, ...},
-            {'tg_op': INSERT, 'table': A, ...},
-        ]
+        txmin/txmax do not filter the slot. txmin is unused (kept for the
+        callers). txmax is only a fallback for the transaction id
+        checkpoint, when checkpoint is not given.
 
-        We will have 3 groups being synced together in one execution
-        First 3 INSERT, Next 2 DELETE and then the next 2 INSERT.
-        Perhaps this could be improved but this is the best approach so far.
-
-        TODO: We can also process all INSERTS together and rearrange
-        them as done below
+        Consecutive rows with the same (tg_op, table) are indexed as one
+        bulk group, e.g. 3 INSERT, then 2 DELETE, then 2 INSERT give 3
+        groups, in that order.
         """
-        offset: int = 0
         limit: int = (
             logical_slot_chunk_size or settings.LOGICAL_SLOT_CHUNK_SIZE
         )
-        current: int = 0
-        # hold one advisory lock across count, peek, index and consume:
-        # with per-call locking a competing consumer (the slot cleanup
-        # thread or another process) could drain the slot between peek
-        # pages, discarding the unindexed remainder. advisory_lock is
-        # re-entrant per thread, so the nested locks in the wrappers
-        # below are no-ops.
+        chunk_bytes: int = max(1, settings.LOGICAL_SLOT_CHUNK_BYTES)
+        # hold one advisory lock across all ranges: with a lock per call a
+        # competing consumer (the slot cleanup thread or another process)
+        # could advance the slot past changes that are not indexed yet.
         with self.advisory_lock(
             self.__name, max_retries=None, retry_interval=0.1
         ):
-            # one deterministic bound shared by the index and consume
-            # phases: without it, get_changes would consume entries that
-            # were never peeked (e.g. changes committed while this runs)
-            if upto_lsn is None:
-                upto_lsn = self.current_wal_lsn
-            total: int = self.logical_slot_count_changes(
-                self.__name,
-                upto_lsn=upto_lsn,
-            )
+            # never past the flush position: decoding stops there, but the
+            # advance would not, and could discard a commit not yet read
+            flush_lsn: str = self.current_wal_flush_lsn
+            if upto_lsn is None or lsn_to_int(upto_lsn) > lsn_to_int(
+                flush_lsn
+            ):
+                upto_lsn = flush_lsn
+            end: int = lsn_to_int(upto_lsn)
+            first: t.Optional[int] = None
+            last: int = -1
             while True:
-                # peek one page of up to limit rows
-                raw: t.List[sa.engine.row.Row] = (
-                    self.logical_slot_peek_changes(
-                        slot_name=self.__name,
-                        upto_lsn=upto_lsn,
-                        limit=limit,
-                        offset=offset,
+                lsns = self.replication_slot_lsns(self.__name)
+                if lsns is None:
+                    raise ReplicationSlotError(
+                        f'Replication slot "{self.__name}" not found'
                     )
-                )
-                if not raw:
+                restart: int = lsn_to_int(lsns[0] or lsns[1])
+                position: int = lsn_to_int(lsns[1])
+                if position >= end:
                     break
-                offset += limit
+                if position <= last:
+                    raise ReplicationSlotError(
+                        f'Replication slot "{self.__name}" did not advance'
+                    )
+                last = position
+                if first is None:
+                    first = position
+                step: int = min(
+                    max(chunk_bytes, position - restart), 8 * chunk_bytes
+                )
+                bound_lsn: str = int_to_lsn(min(position + step, end))
 
-                # parse and filter out BEGIN/COMMIT and unwanted schemas
-                payloads: t.List[Payload] = []
-                for row in raw:
-                    if TX_BOUNDARY_RE.match(row.data) or LOGICAL_MSG_RE.match(
-                        row.data
-                    ):
-                        continue
-                    try:
-                        payload: Payload = self.parse_logical_slot(row.data)
-                    except Exception:
-                        logger.exception(f"Error parsing row: {row.data}")
-                        raise
-                    if payload.schema in self.tree.schemas:
-                        payloads.append(payload)
+                for raw in self.logical_slot_stream_changes(
+                    self.__name, upto_lsn=bound_lsn, chunk_size=limit
+                ):
+                    # parse and filter out BEGIN/COMMIT and unwanted schemas
+                    payloads: t.List[Payload] = []
+                    for row in raw:
+                        if TX_BOUNDARY_RE.match(
+                            row.data
+                        ) or LOGICAL_MSG_RE.match(row.data):
+                            continue
+                        try:
+                            payload: Payload = self.parse_logical_slot(
+                                row.data
+                            )
+                        except Exception:
+                            logger.exception(f"Error parsing row: {row.data}")
+                            raise
+                        if payload.schema in self.tree.schemas:
+                            payloads.append(payload)
 
-                if payloads:
-                    # bulk-index each consecutive run of (tg_op, table)
+                    # bulk index each consecutive run of (tg_op, table)
                     for (op, tbl), run in groupby(
                         payloads,
                         key=lambda payload: (payload.tg_op, payload.table),
                     ):
                         batch: list = list(run)
                         logger.debug(f"op: {op} tbl {tbl} - {len(batch)}")
-                        current += len(batch)
-                        self.log_xlog_progress(current, total, bar_length=30)
                         self.search_client.bulk(
                             self.index, self._payloads(batch)
                         )
                         self.count["xlog"] += len(batch)
 
-            # mark those rows consumed: same LSN bound as the peek phase
-            # so exactly what was indexed gets discarded, nothing more
-            self.logical_slot_get_changes(
-                slot_name=self.__name,
-                upto_lsn=upto_lsn,
-            )
-        # prefer the caller-supplied snapshot xmin: checkpointing at
+                # the range is indexed: discard it
+                self.replication_slot_advance(self.__name, bound_lsn)
+                self._xlog_progress(lsn_to_int(bound_lsn) - first, end - first)
+        # prefer the snapshot xmin of the caller: checkpointing at
         # txmax would skip transactions that were still in progress
         # during this pull and commit later
         self.checkpoint = checkpoint or txmax or self.txid_current
@@ -2500,8 +2504,9 @@ class Sync(Base, metaclass=Singleton):
             # interval to rescan from the beginning.
             self.checkpoint = snapshot_xmin
         else:
-            # this is the max lsn we should go upto
-            upto_lsn: str = self.current_wal_lsn
+            # this is the max lsn we should go upto: the flush position,
+            # because decoding never reads past it
+            upto_lsn: str = self.current_wal_flush_lsn
             try:
                 # now sync up to txmax to capture everything we may have missed
                 self.logical_slot_changes(
@@ -2660,7 +2665,17 @@ class Sync(Base, metaclass=Singleton):
     def _truncate_slots(self) -> None:
         if self._truncate:
             logger.debug(f"Truncating replication slot: {self.__name}")
-            self.logical_slot_get_changes(self.__name, upto_nchanges=None)
+            # under the lock, so that the positions cannot change between
+            # the read and the advance (an advance below confirmed_flush_lsn
+            # is an error). The advance writes no temp files, unlike
+            # get_changes.
+            with self.advisory_lock(
+                self.__name, max_retries=None, retry_interval=0.1
+            ):
+                lsns = self.replication_slot_lsns(self.__name)
+                flush_lsn: str = self.current_wal_flush_lsn
+                if lsns and lsn_to_int(flush_lsn) > lsn_to_int(lsns[1]):
+                    self.replication_slot_advance(self.__name, flush_lsn)
 
     @threaded
     @exception

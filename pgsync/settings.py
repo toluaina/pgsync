@@ -36,8 +36,14 @@ CHECKPOINT_PATH = env.str("CHECKPOINT_PATH", default="./")
 REDIS_CHECKPOINT = env.bool("REDIS_CHECKPOINT", default=False)
 # Use JOIN queries instead of subqueries
 JOIN_QUERIES = env.bool("JOIN_QUERIES", default=False)
-# Batch size for logical slot changes (minimizes temp file disk usage)
+# Rows fetched per page when PGSync reads the logical slot (client memory)
 LOGICAL_SLOT_CHUNK_SIZE = env.int("LOGICAL_SLOT_CHUNK_SIZE", default=5000)
+# WAL bytes in one read of the logical slot (up to 8 times this while an open
+# transaction makes Postgres decode WAL again). Postgres writes the decoded
+# result of a read to temp files, so this bound limits the temp disk.
+LOGICAL_SLOT_CHUNK_BYTES = env.int(
+    "LOGICAL_SLOT_CHUNK_BYTES", default=64 * 1024 * 1024
+)
 # Stdout log interval in seconds
 LOG_INTERVAL = env.float("LOG_INTERVAL", default=0.5)
 # Stdout status line: "keyvalue", or "legacy" for the old line at each interval

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import typing as t
 from collections import namedtuple
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,12 +14,13 @@ import pytest
 import sqlalchemy as sa
 from mock import ANY, call, patch, PropertyMock
 
-from pgsync.base import Base, Payload
+from pgsync.base import Base, int_to_lsn, lsn_to_int, Payload
 from pgsync.exc import (
     ForeignKeyError,
     InvalidTGOPError,
     PrimaryKeyNotFoundError,
     RDSError,
+    ReplicationSlotError,
     SchemaError,
 )
 from pgsync.node import Node
@@ -30,6 +31,60 @@ from pgsync.sync import settings, Sync
 from .testing_utils import override_env_var
 
 ROW = namedtuple("Row", ["data", "xid"])
+
+INSERT_ROW: str = (
+    "table public.book: INSERT: id[integer]:10 isbn[character "
+    "varying]:'888' title[character varying]:'My book title' "
+    "description[character varying]:null copyright[character "
+    "varying]:null tags[jsonb]:null publisher_id[integer]:null"
+)
+
+
+@contextmanager
+def slot_range(ranges, start="0/1000000", end="0/1000100", restart=None):
+    """Fix the slot positions and the pages that each streamed peek yields.
+
+    ranges: one list of pages for each range the replay reads.
+    restart: restart_lsn as a function of the slot position (None: none).
+    The mocked advance moves the slot position, and records the bound in
+    mock_advance.log.
+    """
+    feeds = iter(ranges)
+    position = {"lsn": start}
+
+    def lsns(*args):
+        lsn = position["lsn"]
+        return (restart(lsn) if restart else None), lsn
+
+    def advance(slot, lsn):
+        mock_advance.log.append(lsn)
+        position["lsn"] = lsn
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch("pgsync.sync.Sync.replication_slot_lsns", side_effect=lsns)
+        )
+        stack.enter_context(
+            patch(
+                "pgsync.sync.Sync.current_wal_flush_lsn",
+                new_callable=PropertyMock,
+                return_value=end,
+            )
+        )
+        mock_stream = stack.enter_context(
+            patch(
+                "pgsync.sync.Sync.logical_slot_stream_changes",
+                side_effect=lambda *a, **k: iter(next(feeds, [])),
+            )
+        )
+        mock_advance = stack.enter_context(
+            patch(
+                "pgsync.sync.Sync.replication_slot_advance",
+                side_effect=advance,
+            )
+        )
+        mock_advance.log = []
+        yield mock_stream, mock_advance
 
 
 def make_root_sync(routing: str):
@@ -198,119 +253,48 @@ class TestSync(object):
 
     @patch("pgsync.sync.logger")
     def test_logical_slot_changes(self, mock_logger, sync):
-        with patch("pgsync.sync.Sync.logical_slot_peek_changes") as mock_peek:
-            mock_peek.side_effect = [
-                [ROW("BEGIN 72736", 1234)],
-                [],
-            ]
+        # a transaction boundary only: nothing to index, the range is advanced
+        with slot_range([[[ROW("BEGIN 72736", 1234)]]]) as (stream, advance):
             with patch("pgsync.sync.Sync.sync") as mock_sync:
                 sync.logical_slot_changes()
-                assert mock_peek.call_args_list == [
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=0,
-                    ),
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=5000,
-                    ),
-                ]
+                stream.assert_called_once_with(
+                    "testdb_testdb", upto_lsn="0/1000100", chunk_size=5000
+                )
+                advance.assert_called_once_with("testdb_testdb", "0/1000100")
                 mock_sync.assert_not_called()
 
-        with patch("pgsync.sync.Sync.logical_slot_peek_changes") as mock_peek:
-            mock_peek.side_effect = [
-                [ROW("COMMIT 72736", 1234)],
-                [],
-            ]
-            with patch("pgsync.sync.Sync.sync"):
+        with slot_range([[[ROW("COMMIT 72736", 1234)]]]) as (stream, advance):
+            with patch("pgsync.sync.Sync.sync") as mock_sync:
                 sync.logical_slot_changes()
-                assert mock_peek.call_args_list == [
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=0,
-                    ),
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=5000,
-                    ),
-                ]
+                stream.assert_called_once()
                 mock_sync.assert_not_called()
 
-        with patch("pgsync.sync.Sync.logical_slot_peek_changes") as mock_peek:
-            mock_peek.side_effect = [
-                [
-                    ROW(
-                        "table public.book: INSERT: id[integer]:10 isbn[character "  # noqa E501
-                        "varying]:'888' title[character varying]:'My book title' "  # noqa E501
-                        "description[character varying]:null copyright[character "  # noqa E501
-                        "varying]:null tags[jsonb]:null publisher_id[integer]:null",  # noqa E501
-                        1234,
-                    ),
-                ],
-                [],
-            ]
-
-            with patch(
-                "pgsync.sync.Sync.logical_slot_get_changes"
-            ) as mock_get:
-                with patch("pgsync.sync.Sync.sync") as mock_sync:
-                    sync.logical_slot_changes()
-                    assert mock_peek.call_args_list == [
-                        call(
-                            slot_name="testdb_testdb",
-                            upto_lsn=ANY,
-                            limit=5000,
-                            offset=0,
-                        ),
-                        call(
-                            slot_name="testdb_testdb",
-                            upto_lsn=ANY,
-                            limit=5000,
-                            offset=5000,
-                        ),
-                    ]
-                    mock_get.assert_called_once()
-                    mock_sync.assert_called_once()
-                    assert mock_logger.debug.call_args_list == [
-                        call("op: INSERT tbl book - 1"),
-                        call("tg_op: INSERT table: public.book"),
-                    ]
+        with slot_range([[[ROW(INSERT_ROW, 1234)]]]) as (stream, advance):
+            with patch("pgsync.sync.Sync.sync") as mock_sync:
+                sync.logical_slot_changes()
+                stream.assert_called_once()
+                advance.assert_called_once_with("testdb_testdb", "0/1000100")
+                mock_sync.assert_called_once()
+                assert mock_logger.debug.call_args_list == [
+                    call("op: INSERT tbl book - 1"),
+                    call("tg_op: INSERT table: public.book"),
+                ]
 
         with pytest.raises(Exception) as excinfo:
-            with patch(
-                "pgsync.sync.Sync.logical_slot_peek_changes"
-            ) as mock_peek:
-                mock_peek.side_effect = [
-                    [
-                        ROW(
-                            "table public.book: INSERT: id[integer]:10 isbn[character "  # noqa E501
-                            "varying]:'888' title[character varying]:'My book title' "  # noqa E501
-                            "description[character varying]:null copyright[character "  # noqa E501
-                            "varying]:null tags[jsonb]:null publisher_id[integer]:null",  # noqa E501
-                            1234,
-                        ),
-                    ],
-                    [],
-                ]
-
+            with slot_range([[[ROW(INSERT_ROW, 1234)]]]) as (stream, advance):
                 with patch(
-                    "pgsync.sync.Sync.logical_slot_get_changes"
-                ) as mock_get:
-                    with patch(
-                        "pgsync.sync.Sync.parse_logical_slot",
-                        side_effect=Exception,
-                    ):
-                        with patch("pgsync.sync.Sync.sync") as mock_sync:
-                            sync.logical_slot_changes()
-            assert "Error parsing row" in str(excinfo.value)
+                    "pgsync.sync.Sync.parse_logical_slot",
+                    side_effect=Exception,
+                ):
+                    with patch("pgsync.sync.Sync.sync"):
+                        sync.logical_slot_changes()
+        assert excinfo.type is Exception
+        # the row is logged with its text, and the error is raised again
+        assert mock_logger.exception.call_args.args[0] == (
+            f"Error parsing row: {INSERT_ROW}"
+        )
+        # a row that cannot be parsed is never discarded
+        advance.assert_not_called()
 
     @patch("pgsync.sync.logger")
     def test_logical_slot_changes_skips_heartbeat(self, mock_logger, sync):
@@ -326,162 +310,356 @@ class TestSync(object):
             "message: transactional: 1 prefix: datastream, "
             "sz: 13 content:cdc heartbeat"
         )
-        insert: str = (
-            "table public.book: INSERT: id[integer]:10 isbn[character "
-            "varying]:'888' title[character varying]:'My book title' "
-            "description[character varying]:null copyright[character "
-            "varying]:null tags[jsonb]:null publisher_id[integer]:null"
-        )
-        with patch("pgsync.sync.Sync.logical_slot_peek_changes") as mock_peek:
-            mock_peek.side_effect = [
-                [
-                    ROW("BEGIN 72736", 72736),
-                    ROW(heartbeat, 72736),
-                    ROW(insert, 72736),
-                    ROW("COMMIT 72736", 72736),
-                ],
-                [],
+        pages = [
+            [
+                ROW("BEGIN 72736", 72736),
+                ROW(heartbeat, 72736),
+                ROW(INSERT_ROW, 72736),
+                ROW("COMMIT 72736", 72736),
             ]
-            with patch("pgsync.sync.Sync.logical_slot_get_changes"):
-                with patch("pgsync.sync.Sync.sync"):
-                    with patch(
-                        "pgsync.sync.Sync.parse_logical_slot",
-                        wraps=sync.parse_logical_slot,
-                    ) as spy_parse:
-                        # Must not raise LogicalSlotParseError on the heartbeat
-                        sync.logical_slot_changes()
+        ]
+        with slot_range([pages]):
+            with patch("pgsync.sync.Sync.sync"):
+                with patch(
+                    "pgsync.sync.Sync.parse_logical_slot",
+                    wraps=sync.parse_logical_slot,
+                ) as spy_parse:
+                    # Must not raise LogicalSlotParseError on the heartbeat
+                    sync.logical_slot_changes()
 
         parsed_rows: t.List[str] = [
             c.args[0] for c in spy_parse.call_args_list
         ]
         assert heartbeat not in parsed_rows
-        assert insert in parsed_rows
+        assert INSERT_ROW in parsed_rows
 
     @patch("pgsync.sync.SearchClient.bulk")
     @patch("pgsync.sync.logger")
     def test_logical_slot_changes_lsn_cursor(
         self, mock_logger, mock_bulk, sync
     ):
-        """The slot is an LSN cursor: peek and get share one bound, no xid filter.
+        """The slot is an LSN cursor: peek and advance share one bound.
 
-        Consuming an entry that was never indexed loses it permanently
-        (deletes have no other recovery path), so the consume phase must
-        use exactly the LSN bound the index phase used, and no entry may
+        Discarding an entry that was never indexed loses it permanently
+        (deletes have no other recovery path), so each advance must use
+        exactly the bound of the range that was indexed, and no entry may
         be excluded by transaction id.
         """
-        insert: str = (
-            "table public.book: INSERT: id[integer]:10 isbn[character "
-            "varying]:'888' title[character varying]:'My book title' "
-            "description[character varying]:null copyright[character "
-            "varying]:null tags[jsonb]:null publisher_id[integer]:null"
-        )
-        with patch(
-            "pgsync.sync.Sync.current_wal_lsn",
-            new_callable=PropertyMock,
-            return_value="0/DEADBEEF",
+        with slot_range([[[ROW(INSERT_ROW, 1234)]]], end="0/DEADBEEF") as (
+            stream,
+            advance,
         ):
-            with patch(
-                "pgsync.sync.Sync.logical_slot_count_changes"
-            ) as mock_count:
-                mock_count.return_value = 1
-                with patch(
-                    "pgsync.sync.Sync.logical_slot_peek_changes"
-                ) as mock_peek:
-                    mock_peek.side_effect = [[ROW(insert, 1234)], []]
-                    with patch(
-                        "pgsync.sync.Sync.logical_slot_get_changes"
-                    ) as mock_get:
-                        with patch("pgsync.sync.Sync.sync"):
-                            # txmin/txmax must not filter the slot
-                            sync.logical_slot_changes(txmin=5, txmax=10)
+            with patch("pgsync.sync.Sync.sync"):
+                with patch.object(
+                    settings, "LOGICAL_SLOT_CHUNK_BYTES", 1 << 40
+                ):
+                    # txmin/txmax must not filter the slot
+                    sync.logical_slot_changes(txmin=5, txmax=10)
 
-        for peek_call in mock_peek.call_args_list:
-            assert "txmin" not in peek_call.kwargs
-            assert "txmax" not in peek_call.kwargs
-            assert peek_call.kwargs["upto_lsn"] == "0/DEADBEEF"
-        mock_count.assert_called_once_with(
-            "testdb_testdb", upto_lsn="0/DEADBEEF"
+        for stream_call in stream.call_args_list:
+            assert "txmin" not in stream_call.kwargs
+            assert "txmax" not in stream_call.kwargs
+        stream.assert_called_once_with(
+            "testdb_testdb", upto_lsn="0/DEADBEEF", chunk_size=5000
         )
-        mock_get.assert_called_once_with(
-            slot_name="testdb_testdb", upto_lsn="0/DEADBEEF"
-        )
+        advance.assert_called_once_with("testdb_testdb", "0/DEADBEEF")
         # the row was indexed even though its xid (1234) is outside
-        # [txmin, txmax): nothing is consumed without being indexed
+        # [txmin, txmax): nothing is discarded without being indexed
         mock_bulk.assert_called_once()
 
     @patch("pgsync.sync.logger")
-    def test_logical_slot_changes_explicit_lsn_not_overridden(
+    def test_logical_slot_changes_explicit_lsn_is_clamped_to_flush(
         self, mock_logger, sync
     ):
-        """A caller-supplied upto_lsn is used as-is for both phases."""
-        with patch(
-            "pgsync.sync.Sync.current_wal_lsn",
-            new_callable=PropertyMock,
-        ) as mock_lsn:
-            with patch(
-                "pgsync.sync.Sync.logical_slot_count_changes"
-            ) as mock_count:
-                mock_count.return_value = 0
-                with patch(
-                    "pgsync.sync.Sync.logical_slot_peek_changes"
-                ) as mock_peek:
-                    mock_peek.side_effect = [[]]
-                    with patch(
-                        "pgsync.sync.Sync.logical_slot_get_changes"
-                    ) as mock_get:
-                        sync.logical_slot_changes(upto_lsn="0/AAAA1111")
-        mock_lsn.assert_not_called()
-        mock_get.assert_called_once_with(
-            slot_name="testdb_testdb", upto_lsn="0/AAAA1111"
-        )
+        """An upto_lsn from the caller is used if it is not past the flush
+        position, and clamped to the flush position if it is.
+
+        Decoding never reads past the flush position, but the advance reads
+        it again later: an advance to a later bound could discard a commit
+        that the peek did not read.
+        """
+        for upto, flush, expected in (
+            ("0/AAAA1111", "0/AAAA2222", "0/AAAA1111"),
+            ("0/AAAA3333", "0/AAAA2222", "0/AAAA2222"),
+        ):
+            with slot_range([[]], start="0/AAAA0000", end=flush) as (
+                stream,
+                advance,
+            ):
+                sync.logical_slot_changes(upto_lsn=upto)
+            advance.assert_called_once_with("testdb_testdb", expected)
+            stream.assert_called_once_with(
+                "testdb_testdb", upto_lsn=expected, chunk_size=5000
+            )
 
     @patch("pgsync.sync.logger")
     def test_logical_slot_changes_atomic_under_advisory_lock(
         self, mock_logger, sync
     ):
-        """Count, peek and consume must all run under one advisory lock.
+        """The position lookups, every peek and every advance run under one
+        advisory lock.
 
         Per-call locking would let a competing consumer (the slot
-        cleanup thread or another process) drain the slot between two
-        peek pages, permanently discarding the unindexed remainder.
+        cleanup thread or another process) advance the slot between a
+        peek and its advance, permanently discarding unindexed changes.
         """
         key: int = sync.advisory_key("testdb_testdb")
 
         def lock_held() -> bool:
             return key in getattr(sync._advisory_locks_held, "keys", set())
 
-        observed: dict = {"count": [], "peek": [], "get": []}
-
-        def fake_count(*args, **kwargs):
-            observed["count"].append(lock_held())
-            return 0
-
-        def fake_peek(**kwargs):
-            observed["peek"].append(lock_held())
-            return []
-
-        def fake_get(**kwargs):
-            observed["get"].append(lock_held())
-
-        with patch(
-            "pgsync.sync.Sync.logical_slot_count_changes",
-            side_effect=fake_count,
+        observed: dict = {"peek": [], "advance": []}
+        with slot_range([[], []], start="0/AAAA0000", end="0/AAAA4000") as (
+            stream,
+            advance,
         ):
-            with patch(
-                "pgsync.sync.Sync.logical_slot_peek_changes",
-                side_effect=fake_peek,
-            ):
-                with patch(
-                    "pgsync.sync.Sync.logical_slot_get_changes",
-                    side_effect=fake_get,
-                ):
-                    sync.logical_slot_changes(upto_lsn="0/AAAA1111")
+            stream.side_effect = lambda *a, **k: (
+                observed["peek"].append(lock_held()) or iter([])
+            )
+            moved = advance.side_effect
+            advance.side_effect = lambda *a: (
+                observed["advance"].append(lock_held()) or moved(*a)
+            )
+            with patch.object(settings, "LOGICAL_SLOT_CHUNK_BYTES", 0x2000):
+                sync.logical_slot_changes()
 
-        assert observed["count"] == [True]
-        assert observed["peek"] == [True]
-        assert observed["get"] == [True]
+        # 0x4000 bytes in 2 ranges of 0x2000
+        assert observed["peek"] == [True, True]
+        assert observed["advance"] == [True, True]
         # and the lock is released afterwards
         assert not lock_held()
+
+    @patch("pgsync.sync.SearchClient.bulk")
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_bounded_ranges(
+        self, mock_logger, mock_bulk, sync
+    ):
+        """Each read covers at most LOGICAL_SLOT_CHUNK_BYTES of WAL, and the
+        slot is advanced to the bound of each range after it is indexed."""
+        commit = [[ROW("BEGIN 1", 1), ROW(INSERT_ROW, 1), ROW("COMMIT 1", 1)]]
+        order: list = []
+        mock_bulk.side_effect = lambda *a, **k: order.append("bulk")
+        with slot_range(
+            [commit, commit, commit], start="0/0", end="0/6000"
+        ) as (stream, advance):
+            advance.log = order
+            with patch("pgsync.sync.Sync.sync"):
+                with patch.object(settings, "LOGICAL_SLOT_CHUNK_BYTES", 8192):
+                    sync.logical_slot_changes()
+        # 0x6000 bytes in 3 ranges of 0x2000
+        assert [c.kwargs["upto_lsn"] for c in stream.call_args_list] == [
+            "0/2000",
+            "0/4000",
+            "0/6000",
+        ]
+        # each range is indexed before its advance
+        assert order == ["bulk", "0/2000", "bulk", "0/4000", "bulk", "0/6000"]
+
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_range_covers_the_reread(
+        self, mock_logger, sync
+    ):
+        """A read decodes from restart_lsn. The next range is at least the
+        WAL from restart_lsn to the slot, up to 8 times the chunk bytes."""
+        c = 0x2000
+        # an open transaction holds restart_lsn at 0 up to 32 ranges
+        with slot_range(
+            [],
+            start="0/0",
+            end=int_to_lsn(60 * c),
+            restart=lambda lsn: "0/0" if lsn_to_int(lsn) < 32 * c else None,
+        ) as (stream, _):
+            with patch.object(settings, "LOGICAL_SLOT_CHUNK_BYTES", c):
+                sync.logical_slot_changes()
+        bounds = [
+            lsn_to_int(call.kwargs["upto_lsn"])
+            for call in stream.call_args_list
+        ]
+        steps = [b - a for a, b in zip([0] + bounds, bounds)]
+        assert steps[:7] == [c, c, 2 * c, 4 * c, 8 * c, 8 * c, 8 * c]
+        assert set(steps[7:]) == {c}
+
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_crash_keeps_earlier_ranges(
+        self, mock_logger, sync
+    ):
+        """If indexing fails in a range, that range and the later ranges
+        are not advanced, and the earlier ranges stay advanced."""
+        commit = [[ROW("BEGIN 1", 1), ROW(INSERT_ROW, 1), ROW("COMMIT 1", 1)]]
+        calls = {"n": 0}
+
+        def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("search engine down")
+
+        with slot_range(
+            [commit, commit, commit], start="0/0", end="0/6000"
+        ) as (stream, advance):
+            with patch("pgsync.sync.Sync.sync"):
+                with patch.object(settings, "LOGICAL_SLOT_CHUNK_BYTES", 8192):
+                    with patch.object(
+                        sync.search_client, "bulk", side_effect=flaky
+                    ):
+                        with pytest.raises(RuntimeError):
+                            sync.logical_slot_changes()
+        advance.assert_called_once_with("testdb_testdb", "0/2000")
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_real_ranges(self, mock_logger, sync):
+        """On a real slot: many ranges of one page while a transaction is open
+        (it holds restart_lsn back), then again after it commits. Each
+        replay indexes exactly the changes of one full peek, in order."""
+        slot: str = "testdb_testdb"
+        engine = sync.engine
+
+        def key(payload: Payload) -> str:
+            data = payload.new or payload.old
+            return f"{payload.tg_op} {payload.table} {sorted(data.items())}"
+
+        def full_peek() -> t.List[str]:
+            rows = sync.logical_slot_peek_changes(
+                slot, upto_lsn=sync.current_wal_flush_lsn
+            )
+            return [
+                key(sync.parse_logical_slot(row.data))
+                for row in rows
+                if row.data.startswith("table public.")
+            ]
+
+        chunk: int = 8192
+
+        def replay() -> t.List[str]:
+            seen: t.List[str] = []
+            reads: list = []
+            real_lsns = sync.replication_slot_lsns
+
+            def lsns(name):
+                value = real_lsns(name)
+                reads.append(value)
+                return value
+
+            with patch.object(
+                sync,
+                "_payloads",
+                side_effect=lambda batch: [key(p) for p in batch],
+            ):
+                with patch.object(
+                    sync.search_client,
+                    "bulk",
+                    side_effect=lambda index, docs: seen.extend(docs),
+                ):
+                    with patch(
+                        "pgsync.sync.Sync.logical_slot_stream_changes",
+                        wraps=sync.logical_slot_stream_changes,
+                    ) as spy:
+                        with patch.object(
+                            sync, "replication_slot_lsns", side_effect=lsns
+                        ):
+                            with patch.object(
+                                settings, "LOGICAL_SLOT_CHUNK_BYTES", chunk
+                            ):
+                                sync.logical_slot_changes()
+            bounds = [
+                lsn_to_int(c.kwargs["upto_lsn"]) for c in spy.call_args_list
+            ]
+            end: int = bounds[-1] if bounds else 0
+            # each range follows the rule: at least the WAL from
+            # restart_lsn, at least one chunk, at most 8 chunks
+            for (restart, position), bound in zip(reads, bounds):
+                restart_i = lsn_to_int(restart or position)
+                position_i = lsn_to_int(position)
+                step = min(max(chunk, position_i - restart_i), 8 * chunk)
+                assert bound == min(position_i + step, end)
+            replay.ranges = len(bounds)
+            replay.longest = max(
+                [b - lsn_to_int(r[1]) for r, b in zip(reads, bounds)] or [0]
+            )
+            return seen
+
+        sync.replication_slot_advance(slot, sync.current_wal_flush_lsn)
+        held = engine.connect()
+        try:
+            # an open transaction: it holds restart_lsn back
+            held.execute(
+                sa.text(
+                    "INSERT INTO book (isbn, title, description) "
+                    "SELECT 'held-' || i, 'held', repeat('h', 200) "
+                    "FROM generate_series(1, 300) i"
+                )
+            )
+            with engine.connect() as conn:
+                for batch in range(40):
+                    conn.execute(
+                        sa.text(
+                            "INSERT INTO book (isbn, title, description) "
+                            "SELECT 'small-' || i, 'small', repeat('s', 200) "
+                            f"FROM generate_series({batch * 20 + 1}, "
+                            f"{batch * 20 + 20}) i"
+                        )
+                    )
+                    conn.commit()
+            expected = full_peek()
+            seen = replay()
+            assert len(expected) == 800
+            assert seen == expected
+            assert replay.ranges > 3
+            # the open transaction makes later ranges longer than one chunk
+            assert replay.longest > chunk
+
+            held.commit()
+            expected = full_peek()
+            seen = replay()
+            assert len(expected) == 300
+            assert seen == expected
+            assert full_peek() == []
+        finally:
+            held.rollback()
+            held.close()
+            with engine.connect() as conn:
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM book WHERE isbn LIKE 'held-%' "
+                        "OR isbn LIKE 'small-%'"
+                    )
+                )
+                conn.commit()
+            sync.replication_slot_advance(slot, sync.current_wal_flush_lsn)
+
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_missing_slot(self, mock_logger, sync):
+        with patch(
+            "pgsync.sync.Sync.replication_slot_lsns", return_value=None
+        ):
+            with patch(
+                "pgsync.sync.Sync.replication_slot_advance"
+            ) as mock_advance:
+                with pytest.raises(ReplicationSlotError):
+                    sync.logical_slot_changes(upto_lsn="0/AAAA1111")
+        mock_advance.assert_not_called()
+
+    @patch("pgsync.sync.logger")
+    def test_logical_slot_changes_slot_does_not_advance(
+        self, mock_logger, sync
+    ):
+        """If an advance leaves the slot where it was, raise: do not loop
+        on the same range forever."""
+        with slot_range([[], []], start="0/0", end="0/4000") as (_, advance):
+            advance.side_effect = None
+            with patch.object(settings, "LOGICAL_SLOT_CHUNK_BYTES", 0x2000):
+                with pytest.raises(ReplicationSlotError):
+                    sync.logical_slot_changes()
+        assert advance.call_count == 1
+
+    def test_lsn_conversion(self):
+        for lsn in ("0/0", "0/16B3748", "16/B374D848", "FFFFFFFF/FFFFFFFF"):
+            assert int_to_lsn(lsn_to_int(lsn)) == lsn
+        assert lsn_to_int("1/0") == 1 << 32
+        assert lsn_to_int("0/12C") == 300
 
     @patch("pgsync.sync.SearchClient.bulk")
     @patch("pgsync.sync.logger")
@@ -501,72 +679,55 @@ class TestSync(object):
     def test_logical_slot_changes_groups(
         self, mock_logger, mock_search_client, sync
     ):
-        with patch(
-            "pgsync.sync.Sync.logical_slot_peek_changes"
-        ) as mock_logical_slot_peek_changes:
-            mock_logical_slot_peek_changes.side_effect = [
-                [
-                    ROW("BEGIN 76472", 76472),
-                    ROW(
-                        "table public.book: INSERT: id[integer]:187686 isbn[character varying]:'a1' title[character varying]:'foo' description[character varying]:'the foo' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
-                        76472,
-                    ),
-                    ROW("COMMIT 76472", 76472),
-                    ROW("BEGIN 76473", 76473),
-                    ROW(
-                        "table public.book: INSERT: id[integer]:187687 isbn[character varying]:'a2' title[character varying]:'bar' description[character varying]:'the bar' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
-                        76473,
-                    ),
-                    ROW("COMMIT 76473", 76473),
-                    ROW("BEGIN 76474", 76474),
-                    ROW(
-                        "table public.book: INSERT: id[integer]:187688 isbn[character varying]:'a3' title[character varying]:'bat' description[character varying]:'the bat' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
-                        76474,
-                    ),
-                    ROW("COMMIT 76474", 76474),
-                    ROW("BEGIN 76475", 76475),
-                    ROW(
-                        """table public.book: UPDATE: id[integer]:1 isbn[character varying]:'001' title[character varying]:'xyz' description[character varying]:'de' copyright[character varying]:null tags[jsonb]:'["a", "b", "c"]' doc[jsonb]:'{"a": {"b": {"c": [0, 1, 2, 3, 4]}}, "i": 73, "x": [{"y": 0, "z": 5}, {"y": 1, "z": 6}], "bool": true, "lastname": "Judye", "firstname": "Glenda", "generation": {"name": "X"}, "nick_names": ["Beatriz", "Jean", "Carilyn", "Carol-Jean", "Sara-Ann"], "coordinates": {"lat": 21.1, "lon": 32.9}}' publisher_id[integer]:1 publish_date[timestamp without time zone]:'1980-01-01 00:00:00'""",
-                        76475,
-                    ),
-                    ROW("COMMIT 76475", 76472),
-                    ROW("BEGIN 76476", 76472),
-                    ROW(
-                        """table public.book: UPDATE: id[integer]:2 isbn[character varying]:'002' title[character varying]:'abc' description[character varying]:'Lodsdcsdrem ipsum dodscdslor sit amet' copyright[character varying]:null tags[jsonb]:'["d", "e", "f"]' doc[jsonb]:'{"a": {"b": {"c": [2, 3, 4, 5, 6]}}, "i": 99, "x": [{"y": 2, "z": 3}, {"y": 7, "z": 2}], "bool": false, "lastname": "Jones", "firstname": "Jack", "generation": {"name": "X"}, "nick_names": ["Jack", "Jones", "Jay", "Jay-Jay", "Jackie"], "coordinates": {"lat": 25.1, "lon": 52.2}}' publisher_id[integer]:1 publish_date[timestamp without time zone]:'infinity'""",
-                        76472,
-                    ),
-                    ROW("COMMIT 76476", 76472),
-                    ROW("BEGIN 76477", 76472),
-                    ROW(
-                        "table public.book: INSERT: id[integer]:187689 isbn[character varying]:'a4' title[character varying]:'bax' description[character varying]:'the bax' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
-                        76472,
-                    ),
-                    ROW("COMMIT 76477", 76472),
-                    ROW("BEGIN 76478", 76472),
-                    ROW(
-                        "table public.book: INSERT: id[integer]:187690 isbn[character varying]:'a5' title[character varying]:'box' description[character varying]:'the box' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
-                        76472,
-                    ),
-                    ROW("COMMIT 76478", 76472),
-                ],
-                [],
-            ]
+        page = [
+            ROW("BEGIN 76472", 76472),
+            ROW(
+                "table public.book: INSERT: id[integer]:187686 isbn[character varying]:'a1' title[character varying]:'foo' description[character varying]:'the foo' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
+                76472,
+            ),
+            ROW("COMMIT 76472", 76472),
+            ROW("BEGIN 76473", 76473),
+            ROW(
+                "table public.book: INSERT: id[integer]:187687 isbn[character varying]:'a2' title[character varying]:'bar' description[character varying]:'the bar' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
+                76473,
+            ),
+            ROW("COMMIT 76473", 76473),
+            ROW("BEGIN 76474", 76474),
+            ROW(
+                "table public.book: INSERT: id[integer]:187688 isbn[character varying]:'a3' title[character varying]:'bat' description[character varying]:'the bat' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
+                76474,
+            ),
+            ROW("COMMIT 76474", 76474),
+            ROW("BEGIN 76475", 76475),
+            ROW(
+                """table public.book: UPDATE: id[integer]:1 isbn[character varying]:'001' title[character varying]:'xyz' description[character varying]:'de' copyright[character varying]:null tags[jsonb]:'["a", "b", "c"]' doc[jsonb]:'{"a": {"b": {"c": [0, 1, 2, 3, 4]}}, "i": 73, "x": [{"y": 0, "z": 5}, {"y": 1, "z": 6}], "bool": true, "lastname": "Judye", "firstname": "Glenda", "generation": {"name": "X"}, "nick_names": ["Beatriz", "Jean", "Carilyn", "Carol-Jean", "Sara-Ann"], "coordinates": {"lat": 21.1, "lon": 32.9}}' publisher_id[integer]:1 publish_date[timestamp without time zone]:'1980-01-01 00:00:00'""",
+                76475,
+            ),
+            ROW("COMMIT 76475", 76472),
+            ROW("BEGIN 76476", 76472),
+            ROW(
+                """table public.book: UPDATE: id[integer]:2 isbn[character varying]:'002' title[character varying]:'abc' description[character varying]:'Lodsdcsdrem ipsum dodscdslor sit amet' copyright[character varying]:null tags[jsonb]:'["d", "e", "f"]' doc[jsonb]:'{"a": {"b": {"c": [2, 3, 4, 5, 6]}}, "i": 99, "x": [{"y": 2, "z": 3}, {"y": 7, "z": 2}], "bool": false, "lastname": "Jones", "firstname": "Jack", "generation": {"name": "X"}, "nick_names": ["Jack", "Jones", "Jay", "Jay-Jay", "Jackie"], "coordinates": {"lat": 25.1, "lon": 52.2}}' publisher_id[integer]:1 publish_date[timestamp without time zone]:'infinity'""",
+                76472,
+            ),
+            ROW("COMMIT 76476", 76472),
+            ROW("BEGIN 76477", 76472),
+            ROW(
+                "table public.book: INSERT: id[integer]:187689 isbn[character varying]:'a4' title[character varying]:'bax' description[character varying]:'the bax' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
+                76472,
+            ),
+            ROW("COMMIT 76477", 76472),
+            ROW("BEGIN 76478", 76472),
+            ROW(
+                "table public.book: INSERT: id[integer]:187690 isbn[character varying]:'a5' title[character varying]:'box' description[character varying]:'the box' copyright[character varying]:null tags[jsonb]:null doc[jsonb]:null publisher_id[integer]:1 publish_date[timestamp without time zone]:null",
+                76472,
+            ),
+            ROW("COMMIT 76478", 76472),
+        ]
+        with slot_range([[page]]) as (stream, advance):
             with patch("pgsync.sync.Sync.sync"):
                 sync.logical_slot_changes()
-                assert mock_logical_slot_peek_changes.call_args_list == [
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=0,
-                    ),
-                    call(
-                        slot_name="testdb_testdb",
-                        upto_lsn=ANY,
-                        limit=5000,
-                        offset=5000,
-                    ),
-                ]
+                stream.assert_called_once()
+                advance.assert_called_once()
                 assert mock_logger.debug.call_args_list == [
                     call("op: INSERT tbl book - 3"),
                     call("op: UPDATE tbl book - 2"),
@@ -757,14 +918,28 @@ class TestSync(object):
     @patch("pgsync.sync.logger")
     def test_truncate_slots(self, mock_logger, sync):
         with patch(
-            "pgsync.sync.Sync.logical_slot_get_changes"
-        ) as mock_logical_slot_changes:
-            sync._truncate = True
-            sync._truncate_slots()
-            mock_logical_slot_changes.assert_called_once_with(
-                "testdb_testdb", upto_nchanges=None
-            )
-            mock_logger.debug.assert_called_once_with(
+            "pgsync.sync.Sync.current_wal_flush_lsn",
+            new_callable=PropertyMock,
+            return_value="0/ABC",
+        ):
+            with patch(
+                "pgsync.sync.Sync.replication_slot_lsns",
+                side_effect=[(None, "0/AB0"), (None, "0/ABC")],
+            ):
+                with patch(
+                    "pgsync.sync.Sync.replication_slot_advance"
+                ) as mock_advance:
+                    sync._truncate = True
+                    sync._truncate_slots()
+                    # an advance (no temp files), not get_changes
+                    mock_advance.assert_called_once_with(
+                        "testdb_testdb", "0/ABC"
+                    )
+                    # already at the flush position: no advance (an advance
+                    # below confirmed_flush_lsn is an error)
+                    sync._truncate_slots()
+                    mock_advance.assert_called_once()
+            mock_logger.debug.assert_any_call(
                 "Truncating replication slot: testdb_testdb"
             )
 
@@ -2426,16 +2601,27 @@ class TestSync(object):
         assert sync.tree.root is not None
         assert sync.tree.root.table == "book"
 
-    @patch("pgsync.sync.Sync.logical_slot_get_changes")
-    def test_truncate_slots_when_truncate_true(self, mock_changes, sync):
-        """Test _truncate_slots calls logical_slot_get_changes when _truncate is True."""
-        sync._truncate = True
-        sync._truncate_slots()
-        mock_changes.assert_called_once_with(
-            "testdb_testdb", upto_nchanges=None
-        )
+    @patch("pgsync.sync.Sync.replication_slot_advance")
+    def test_truncate_slots_when_truncate_true(self, mock_advance, sync):
+        """_truncate_slots advances the slot to the flush position, and
+        reads the positions and advances under the slot's advisory lock."""
+        key: int = sync.advisory_key("testdb_testdb")
 
-    @patch("pgsync.sync.Sync.logical_slot_get_changes")
+        def lock_held() -> bool:
+            return key in getattr(sync._advisory_locks_held, "keys", set())
+
+        held: list = []
+        mock_advance.side_effect = lambda *a: held.append(lock_held())
+        with patch(
+            "pgsync.sync.Sync.replication_slot_lsns",
+            side_effect=lambda *a: held.append(lock_held()) or (None, "0/0"),
+        ):
+            sync._truncate = True
+            sync._truncate_slots()
+        mock_advance.assert_called_once_with("testdb_testdb", ANY)
+        assert held == [True, True]
+
+    @patch("pgsync.sync.Sync.replication_slot_advance")
     def test_truncate_slots_when_truncate_false(self, mock_changes, sync):
         """Test _truncate_slots does nothing when _truncate is False."""
         sync._truncate = False

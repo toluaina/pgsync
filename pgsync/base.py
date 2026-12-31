@@ -846,6 +846,87 @@ class Base(object):
         return statement
 
     @property
+    def current_wal_flush_lsn(self) -> str:
+        """The WAL flush position: logical decoding never reads past it."""
+        return self.fetchone(
+            sa.select(sa.func.PG_CURRENT_WAL_FLUSH_LSN()),
+            label="current_wal_flush_lsn",
+        )[0]
+
+    def replication_slot_lsns(
+        self, slot_name: str
+    ) -> t.Optional[t.Tuple[t.Optional[str], str]]:
+        """(restart_lsn, confirmed_flush_lsn) of a logical slot, or None.
+
+        A read of the slot starts its output at confirmed_flush_lsn, but
+        decodes from restart_lsn: the start of the oldest transaction that
+        was open there.
+        """
+        row: t.Optional[sa.engine.Row] = self.fetchone(
+            sa.select(
+                sa.column("restart_lsn"), sa.column("confirmed_flush_lsn")
+            )
+            .select_from(sa.text("PG_REPLICATION_SLOTS"))
+            .where(sa.column("slot_name") == slot_name),
+            label="replication_slot_lsns",
+        )
+        if row is None or row[1] is None:
+            return None
+        return (None if row[0] is None else str(row[0])), str(row[1])
+
+    def replication_slot_advance(self, slot_name: str, upto_lsn: str) -> None:
+        """Move the logical slot to upto_lsn (Postgres 11+).
+
+        Unlike PG_LOGICAL_SLOT_GET_CHANGES, the advance writes no decoded
+        output, so it writes no temp files.
+        """
+        with self.advisory_lock(
+            slot_name, max_retries=None, retry_interval=0.1
+        ):
+            self.execute(
+                sa.select(sa.text("1")).select_from(
+                    sa.func.PG_REPLICATION_SLOT_ADVANCE(slot_name, upto_lsn)
+                )
+            )
+
+    def logical_slot_stream_changes(
+        self,
+        slot_name: str,
+        upto_lsn: str,
+        chunk_size: int,
+    ) -> t.Iterator[t.List[sa.engine.row.Row]]:
+        """Peek the logical slot up to upto_lsn ONE time, in pages of rows.
+
+        One query with a server side cursor: Postgres decodes the range
+        once, and the client holds one page at a time. (LIMIT/OFFSET pages
+        decode the whole range again for each page.)
+        """
+        statement: sa.sql.Select = self._logical_slot_changes(
+            slot_name,
+            sa.func.PG_LOGICAL_SLOT_PEEK_CHANGES,
+            upto_lsn=upto_lsn,
+        )
+        with self.advisory_lock(
+            slot_name, max_retries=None, retry_interval=0.1
+        ):
+            with self.engine.connect() as conn:
+                # the open cursor is "idle in transaction" while the caller
+                # indexes a page: no server timeout (this transaction only)
+                conn.execute(
+                    sa.text(
+                        "SET LOCAL idle_in_transaction_session_timeout = 0"
+                    )
+                )
+                result = conn.execution_options(stream_results=True).execute(
+                    statement
+                )
+                try:
+                    for partition in result.partitions(chunk_size):
+                        yield list(partition)
+                finally:
+                    result.close()
+
+    @property
     def current_wal_lsn(self) -> str:
         return self.fetchone(
             sa.select(sa.func.MAX(sa.text("pg_current_wal_lsn"))).select_from(
@@ -1372,6 +1453,17 @@ class Base(object):
 
 
 # helper methods
+
+
+def lsn_to_int(lsn: str) -> int:
+    """Convert a pg_lsn text value ("16/B374D848") to an integer."""
+    high, low = str(lsn).split("/")
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def int_to_lsn(value: int) -> str:
+    """Convert an integer to pg_lsn text ("16/B374D848")."""
+    return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
 
 
 def subtransactions(session):

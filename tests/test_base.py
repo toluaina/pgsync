@@ -1,6 +1,7 @@
 """Base tests."""
 
 import threading
+import time
 
 import pytest
 import sqlalchemy as sa
@@ -482,6 +483,113 @@ class TestBase(object):
 
         with pytest.raises(sa.exc.ProgrammingError):
             pg_base.drop_replication_slot(1)
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    def test_slot_stream_and_advance(self, connection):
+        """One streamed peek reads a range in pages and keeps the slot
+        where it is; the advance then moves it to the bound."""
+        pg_base = Base(connection.engine.url.database)
+        slot: str = "stream_advance"
+        pg_base.create_replication_slot(slot)
+        try:
+            with pg_base.engine.connect() as conn:
+                conn.execute(
+                    sa.text(
+                        "CREATE TABLE IF NOT EXISTS slot_stream (id INT PRIMARY KEY)"
+                    )
+                )
+                conn.commit()
+                for batch in range(3):
+                    conn.execute(
+                        sa.text(
+                            "INSERT INTO slot_stream SELECT generate_series"
+                            f"({batch * 10 + 1}, {batch * 10 + 10})"
+                        )
+                    )
+                    conn.commit()
+            start: str = pg_base.replication_slot_lsns(slot)[1]
+            bound: str = pg_base.current_wal_flush_lsn
+            pages = list(
+                pg_base.logical_slot_stream_changes(
+                    slot, upto_lsn=bound, chunk_size=7
+                )
+            )
+            assert all(0 < len(page) <= 7 for page in pages)
+            inserts = [
+                row.data
+                for page in pages
+                for row in page
+                if row.data.startswith("table public.slot_stream: INSERT")
+            ]
+            assert len(inserts) == 30
+            # a peek never moves the slot
+            assert pg_base.replication_slot_lsns(slot)[1] == start
+
+            pg_base.replication_slot_advance(slot, bound)
+            assert pg_base.replication_slot_lsns(slot)[1] == bound
+            # nothing is left up to the bound
+            assert [
+                row
+                for page in pg_base.logical_slot_stream_changes(
+                    slot, upto_lsn=bound, chunk_size=7
+                )
+                for row in page
+            ] == []
+            assert pg_base.replication_slot_lsns("noob") is None
+        finally:
+            pg_base.drop_replication_slot(slot)
+            with pg_base.engine.connect() as conn:
+                conn.execute(sa.text("DROP TABLE IF EXISTS slot_stream"))
+                conn.commit()
+
+    def test_slot_stream_survives_idle_timeout(self, connection):
+        """The streamed peek keeps its connection through a server
+        idle_in_transaction_session_timeout while the caller indexes."""
+        pg_base = Base(connection.engine.url.database)
+        slot: str = "stream_idle"
+        pg_base.create_replication_slot(slot)
+
+        def short_timeout(dbapi_conn, record):
+            with dbapi_conn.cursor() as cursor:
+                cursor.execute(
+                    "SET idle_in_transaction_session_timeout = '300ms'"
+                )
+            dbapi_conn.commit()
+
+        try:
+            with pg_base.engine.connect() as conn:
+                conn.execute(
+                    sa.text(
+                        "CREATE TABLE IF NOT EXISTS slot_idle (id INT PRIMARY KEY)"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO slot_idle SELECT generate_series(1, 200)"
+                    )
+                )
+                conn.commit()
+            bound: str = pg_base.current_wal_flush_lsn
+            pg_base.engine.dispose()
+            sa.event.listen(pg_base.engine, "connect", short_timeout)
+            rows: int = 0
+            for page in pg_base.logical_slot_stream_changes(
+                slot, upto_lsn=bound, chunk_size=50
+            ):
+                rows += len(page)
+                time.sleep(0.6)
+            assert rows >= 200
+        finally:
+            if sa.event.contains(pg_base.engine, "connect", short_timeout):
+                sa.event.remove(pg_base.engine, "connect", short_timeout)
+            pg_base.engine.dispose()
+            pg_base.drop_replication_slot(slot)
+            with pg_base.engine.connect() as conn:
+                conn.execute(sa.text("DROP TABLE IF EXISTS slot_idle"))
+                conn.commit()
 
     @pytest.mark.skipif(
         IS_MYSQL_COMPAT,
