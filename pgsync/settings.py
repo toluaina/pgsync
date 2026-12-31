@@ -266,6 +266,10 @@ IS_MYSQL_COMPAT = PG_DRIVER in MYSQL_DRIVERS
 # Complex sync queries with LATERAL JOINs may need 12-16MB to avoid temp files.
 # Set to None to use PostgreSQL server default.
 PG_WORK_MEM = env.str("PG_WORK_MEM", default=None)
+# application_name of PGSync's connections, so pg_stat_activity and
+# monitoring (pgsync-agent) can tell them apart. An application_name in the
+# URL wins. Set it empty to send none (then libpq's PGAPPNAME applies).
+PG_APPLICATION_NAME = env.str("PG_APPLICATION_NAME", default="pgsync")
 
 # =============================================================================
 # Redis/Valkey

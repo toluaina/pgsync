@@ -2069,3 +2069,32 @@ class TestAdvisoryLock:
                 sa.text("SELECT PG_ADVISORY_UNLOCK(:key)").bindparams(key=key)
             )
             blocker.close()
+
+
+@pytest.mark.skipif(
+    IS_MYSQL_COMPAT,
+    reason="application_name is a PostgreSQL connection setting",
+)
+def test_pg_connections_are_named_by_pg_application_name():
+    from pgsync import base as base_module
+
+    url = "postgresql://u@h/books"
+    _, args = base_module._pg_connect_config(database="books", url=url)
+    assert args["application_name"] == "pgsync"  # the default
+    with patch.object(base_module, "PG_APPLICATION_NAME", "pgsync-eu"):
+        _, args = base_module._pg_connect_config(database="books", url=url)
+        assert args["application_name"] == "pgsync-eu"
+    with patch.object(base_module, "PG_APPLICATION_NAME", ""):
+        _, args = base_module._pg_connect_config(database="books", url=url)
+        assert "application_name" not in args  # none sent: PGAPPNAME applies
+    # An application_name in the URL wins, also for the replication
+    # connection, which does not read the URL query.
+    _, args = base_module._pg_connect_config(
+        database="books", url=url + "?application_name=x"
+    )
+    assert args["application_name"] == "x"
+    # Only the query counts, not the same words in a password.
+    _, args = base_module._pg_connect_config(
+        database="books", url="postgresql://u:application_name@h/books"
+    )
+    assert args["application_name"] == "pgsync"

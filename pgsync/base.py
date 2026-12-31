@@ -43,6 +43,7 @@ from .exc import (
 from .settings import (
     IS_MYSQL_COMPAT,
     MYSQL_DATABASE,
+    PG_APPLICATION_NAME,
     PG_DATABASE,
     PG_HOST_RO,
     PG_PASSWORD_RO,
@@ -1497,6 +1498,14 @@ def _pg_connect_config(
             password=password,
             port=port,
         )
+
+    # An application_name in the URL wins. It goes in connect_args too,
+    # because the replication connection does not read the URL query.
+    app_name = (
+        make_url(url).query.get("application_name") or PG_APPLICATION_NAME
+    )
+    if app_name:
+        connect_args["application_name"] = app_name
 
     return url, connect_args
 
