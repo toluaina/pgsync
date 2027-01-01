@@ -222,10 +222,20 @@ class Transform(object):
         if "transform" in nodes.keys():
             if type_ in nodes["transform"]:
                 transform_node = nodes["transform"][type_]
+        copied = False
         for child in nodes.get("children", {}):
             node: dict = cls.get(child, type_)
             if node:
-                transform_node[child.get("label", child["table"])] = node
+                label = child.get("label", child["table"])
+                if isinstance(transform_node, list):
+                    # Multiple concat transforms: add child transforms as
+                    # separate entries without changing the schema config.
+                    if not copied:
+                        transform_node = list(transform_node)
+                        copied = True
+                    transform_node.append({label: node})
+                else:
+                    transform_node[label] = node
         return transform_node
 
     @classmethod

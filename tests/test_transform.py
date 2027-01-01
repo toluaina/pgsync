@@ -1,5 +1,6 @@
 """Transform tests."""
 
+import copy
 from decimal import Decimal
 
 from pgsync.constants import (
@@ -358,6 +359,93 @@ class TestTransform(object):
             "id": "007",
             "level": 1,
         }
+
+    def test_multiple_concat_with_child_transforms(self):
+        """Multiple concat transforms on a node with child concat transforms."""
+        nodes = {
+            "table": "book",
+            "transform": {
+                "concat": [
+                    {
+                        "columns": ["isbn", "title"],
+                        "destination": "search_text",
+                        "delimiter": " - ",
+                    },
+                    {
+                        "columns": ["title", "isbn"],
+                        "destination": "label",
+                        "delimiter": "/",
+                    },
+                ]
+            },
+            "children": [
+                {
+                    "table": "publisher",
+                    "transform": {
+                        "concat": [
+                            {"columns": ["city"], "destination": "place"},
+                            {
+                                "columns": ["name", "city"],
+                                "destination": "publisher_name",
+                                "delimiter": ", ",
+                            },
+                        ]
+                    },
+                    "children": [
+                        {
+                            "table": "address",
+                            "transform": {
+                                "concat": {
+                                    "columns": ["street", "number"],
+                                    "destination": "full",
+                                    "delimiter": " ",
+                                }
+                            },
+                        }
+                    ],
+                },
+                {
+                    "table": "author",
+                    "label": "authors",
+                    "transform": {
+                        "concat": {
+                            "columns": ["first", "last"],
+                            "destination": "full_name",
+                            "delimiter": " ",
+                        }
+                    },
+                },
+            ],
+        }
+        original = copy.deepcopy(nodes)
+
+        def make_row():
+            return {
+                "isbn": "123",
+                "title": "Book",
+                "publisher": {
+                    "name": "Pub",
+                    "city": "Oslo",
+                    "address": {"street": "Main", "number": 5},
+                },
+                "authors": [
+                    {"first": "Ada", "last": "Lovelace"},
+                    {"first": "Alan", "last": "Turing"},
+                ],
+            }
+
+        expected = make_row()
+        expected.update({"search_text": "123 - Book", "label": "Book/123"})
+        expected["publisher"].update(
+            {"place": "Oslo", "publisher_name": "Pub, Oslo"}
+        )
+        expected["publisher"]["address"]["full"] = "Main 5"
+        expected["authors"][0]["full_name"] = "Ada Lovelace"
+        expected["authors"][1]["full_name"] = "Alan Turing"
+
+        assert Transform.transform(make_row(), nodes) == expected
+        assert Transform.transform(make_row(), nodes) == expected
+        assert nodes == original
 
     def test_concat_fields(self):
         nodes = {
