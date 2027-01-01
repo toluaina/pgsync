@@ -136,10 +136,12 @@ ELASTICSEARCH_TYPES = [
 ]
 
 # https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping-params.html
+# The search backend validates field-specific options such as contexts.
 ELASTICSEARCH_MAPPING_PARAMETERS = [
     "analyzer",
     "boost",
     "coerce",
+    "contexts",
     "copy_to",
     "default_metric",
     "dimension",
