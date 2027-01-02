@@ -847,17 +847,13 @@ class TestBase(object):
         assert payload.data == {
             "copyright": None,
             "description": "Stephens Kings It",
-            "doc": '\'{"a": {"b": {"c": [0, 1, 2, 3, 4]}}, "i": 73, "x": [{"y": 0, "z": '
-            '5}, {"y": 1, "z": 6}], "bool": true, "lastname": "Judye", '
-            '"firstname": "Glenda", "generation": {"name": "X"}, "nick_names": '
-            '["Beatriz", "Jean", "Carilyn", "Carol-Jean", "Sara-Ann"], '
-            '"coordinates": {"lat": 21.1, "lon": 32.9}}\'',
+            "doc": '{"a": {"b": {"c": [0, 1, 2, 3, 4]}}, "i": 73, "x": [{"y": 0, "z": 5}, {"y": 1, "z": 6}], "bool": true, "lastname": "Judye", "firstname": "Glenda", "generation": {"name": "X"}, "nick_names": ["Beatriz", "Jean", "Carilyn", "Carol-Jean", "Sara-Ann"], "coordinates": {"lat": 21.1, "lon": 32.9}}',
             "id": 1,
             "isbn": "001",
-            "publish_date": "'1980-01-01 00:00:00'",
+            "publish_date": "1980-01-01 00:00:00",
             "publisher_id": 1,
             "quad": 2e58,
-            "tags": '\'["a", "b", "c"]\'',
+            "tags": '["a", "b", "c"]',
             "title": "It",
         }
         assert payload.old == {}

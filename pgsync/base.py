@@ -1305,8 +1305,14 @@ class Base(object):
                 value = int(value)
             except ValueError:
                 raise
-        if type_.lower() in self.CHAR_TYPES and value.startswith("'"):
-            # drop the enclosing quotes, a quote in the value is doubled
+        if (
+            isinstance(value, str)
+            and len(value) >= 2
+            and value[0] == "'"
+            and value[-1] == "'"
+        ):
+            # test_decoding quotes values of many types, including dates,
+            # timestamps, numerics and enums. A quote in the value is doubled.
             value = value[1:-1].replace("''", "'")
         if type_.lower() == "boolean":
             value = value.lower() != "false"

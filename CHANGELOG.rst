@@ -6,6 +6,7 @@ Changelog
 Unreleased
 ----------
 
+* WAL mode: remove the enclosing quotes from all quoted values in a slot row, including dates, timestamps, numerics and enums, so changes to rows with such keys are synchronized.
 * Preserve spaces and reserved characters in database, search, and Redis connection URL usernames and passwords.
 * WAL mode: read a boolean ``false`` in a slot row as ``False``. Before, it was read as ``True``, which gave a wrong filter when a key column is boolean.
 * WAL mode: read text with a single quote, such as ``O'Brien``, in a slot row as it is stored. Before, the quote was doubled, so a document with such a key was not updated or deleted.
