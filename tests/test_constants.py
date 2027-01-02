@@ -412,3 +412,38 @@ class TestConstants(object):
                 "term_vector",
             ]
         )
+
+    def test_suffix_quoted_values_with_doubled_quotes(self):
+        row = (
+            "table public.book: INSERT: id[integer]:1 "
+            "title[text]:'it''s ''quoted''' empty[text]:'' "
+            'quote[text]:\'\'\'\' doc[jsonb]:"a ""b"" c" '
+            "multi[text]:'line1\nline2 b[integer]:x' tail[integer]:2"
+        )
+        fields = {
+            m["key"]: m["value"] for m in LOGICAL_SLOT_SUFFIX.finditer(row)
+        }
+        assert fields == {
+            "id": "1",
+            "title": "'it''s ''quoted'''",
+            "empty": "''",
+            "quote": "''''",
+            "doc": '"a ""b"" c"',
+            "multi": "'line1\nline2 b[integer]:x'",
+            "tail": "2",
+        }
+
+    def test_suffix_long_quoted_value(self):
+        # a value of a few MB must match whole, and without backtracking
+        # state for each of its characters
+        text = "word it''s two " * 200_000
+        row = (
+            "table public.book: INSERT: id[integer]:1 "
+            f"description[text]:'{text}' tail[integer]:2"
+        )
+        fields = [m.groupdict() for m in LOGICAL_SLOT_SUFFIX.finditer(row)]
+        assert fields == [
+            {"key": "id", "type": "integer", "value": "1"},
+            {"key": "description", "type": "text", "value": f"'{text}'"},
+            {"key": "tail", "type": "integer", "value": "2"},
+        ]

@@ -230,8 +230,10 @@ LOGICAL_SLOT_SUFFIX = re.compile(
     r":"
     r"(?P<value>"
     r"null|true|false|NaN|Infinity|-Infinity|"
-    r'"(?:[^"]|"")*"|'  # double-quoted, supports "" escape
-    r"'(?:[^']|'')*'|"  # single-quoted, supports '' escape
+    # quoted values are matched in runs between doubled quotes: one
+    # character per iteration keeps backtracking state for each of them
+    r'"[^"]*(?:""[^"]*)*"|'  # double-quoted, supports "" escape
+    r"'[^']*(?:''[^']*)*'|"  # single-quoted, supports '' escape
     r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|"  # numbers: -1, 3.14, 9e-3, 9E+2
     r"[\w$-]+"  # bare tokens like uuid-ish or identifiers
     r")"
