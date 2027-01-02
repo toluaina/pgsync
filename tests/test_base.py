@@ -1,5 +1,6 @@
 """Base tests."""
 
+import json
 import threading
 import time
 
@@ -20,13 +21,16 @@ from pgsync.base import (
     pg_execute,
     TupleIdentifierType,
 )
-from pgsync.constants import DEFAULT_SCHEMA
+from pgsync.constants import DEFAULT_SCHEMA, MATERIALIZED_VIEW, TRIGGER_FUNC
 from pgsync.exc import (
     LogicalSlotParseError,
     ReplicationSlotError,
     TableNotFoundError,
 )
 from pgsync.settings import IS_MYSQL_COMPAT
+from pgsync.singleton import Singleton
+from pgsync.sync import Sync
+from pgsync.trigger import CREATE_TRIGGER_TEMPLATE
 from pgsync.view import CreateView, DropView
 
 
@@ -208,14 +212,28 @@ class TestBasePureHelpers:
             str(call_.args[0]) for call_ in base.execute.call_args_list
         ]
         assert any(
-            "DISABLE TRIGGER public_book_notify" in item for item in statements
+            'DISABLE TRIGGER "public_book_notify"' in item
+            for item in statements
         )
         assert any(
-            "ENABLE TRIGGER public_book_truncate" in item
+            'ENABLE TRIGGER "public_book_truncate"' in item
             for item in statements
         )
         assert any("CREATE OR REPLACE FUNCTION" in item for item in statements)
         assert any("DROP FUNCTION IF EXISTS" in item for item in statements)
+
+    def test_create_function_does_not_replace_inserted_schema_name(self):
+        base = object.__new__(Base)
+        base.execute = MagicMock()
+
+        base.create_function("my_table_notify")
+
+        statement = str(base.execute.call_args.args[0])
+        assert (
+            'CREATE OR REPLACE FUNCTION "my_table_notify"."table_notify"()'
+            in statement
+        )
+        assert 'FROM "my_table_notify"."_view"' in statement
 
     def test_query_helpers_return_rows_and_boolean_existence(self):
         base = object.__new__(Base)
@@ -612,6 +630,182 @@ class TestBase(object):
         mock_logger.debug.assert_any_call(
             "Dropped replication slot: slot_name"
         )
+
+    @pytest.mark.skipif(
+        IS_MYSQL_COMPAT,
+        reason="Skipped because IS_MYSQL_COMPAT env var is set",
+    )
+    @pytest.mark.parametrize(
+        "schema, suffix",
+        [
+            ("Users", "users"),
+            ("some-schema", "some_schema"),
+            ("user", "user_schema"),
+            (DEFAULT_SCHEMA, "public"),
+        ],
+    )
+    def test_quoted_schema_setup_dml_and_teardown(self, schema, suffix):
+        database = f"quoteboot{suffix}"
+        table = "quoted_bootstrap"
+        quoted_schema = f'"{schema}"'
+        qualified_table = f'{quoted_schema}."{table}"'
+        drop_database(database)
+        create_database(database)
+        pg_base = Base(database)
+        sync = None
+        listener_conn = None
+        torn_down = False
+        doc = {
+            "database": database,
+            "index": database,
+            "nodes": {"table": table, "schema": schema},
+        }
+
+        def function_count_and_oid():
+            with pg_base.engine.connect() as conn:
+                return conn.execute(
+                    sa.text(
+                        "SELECT COUNT(*), MAX(p.oid) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE p.proname = :name AND n.nspname = :schema"
+                    ),
+                    {"name": TRIGGER_FUNC, "schema": schema},
+                ).fetchone()
+
+        def trigger_count():
+            with pg_base.engine.connect() as conn:
+                return conn.execute(
+                    sa.text(
+                        "SELECT COUNT(*) FROM pg_trigger t "
+                        "JOIN pg_class c ON c.oid = t.tgrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE NOT t.tgisinternal AND c.relname = :table "
+                        "AND n.nspname = :schema"
+                    ),
+                    {"table": table, "schema": schema},
+                ).scalar()
+
+        def matching_payloads(listener_conn, tg_op):
+            payloads = []
+            while listener_conn.notifies:
+                notice = listener_conn.notifies.pop(0)
+                payload = json.loads(notice.payload)
+                if (
+                    payload["tg_op"] == tg_op
+                    and payload["schema"] == schema
+                    and payload["table"] == table
+                ):
+                    payloads.append(payload)
+            return payloads
+
+        def notification_for(listener_conn, tg_op):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                listener_conn.poll()
+                payloads = matching_payloads(listener_conn, tg_op)
+                if payloads:
+                    quiet_until = time.monotonic() + 0.2
+                    while time.monotonic() < quiet_until:
+                        time.sleep(0.01)
+                        listener_conn.poll()
+                        payloads.extend(
+                            matching_payloads(listener_conn, tg_op)
+                        )
+                    return payloads
+                time.sleep(0.05)
+            raise AssertionError(f"no {tg_op} notification for {schema}")
+
+        def assert_notification(listener_conn, tg_op, key):
+            payloads = notification_for(listener_conn, tg_op)
+            assert len(payloads) == 1
+            assert payloads[0][key]["id"] == 1
+
+        try:
+            with pg_base.engine.begin() as conn:
+                if schema != DEFAULT_SCHEMA:
+                    conn.execute(sa.text(f"CREATE SCHEMA {quoted_schema}"))
+                conn.execute(
+                    sa.text(
+                        f"CREATE TABLE {qualified_table} "
+                        "(id INTEGER PRIMARY KEY, name TEXT)"
+                    )
+                )
+
+            legacy_oid = None
+            if schema == DEFAULT_SCHEMA:
+                pg_base.execute(sa.text(CREATE_TRIGGER_TEMPLATE))
+                legacy_oid = function_count_and_oid()[1]
+
+            sync = Sync(doc, validate=False)
+            sync.setup()
+            first_trigger_count = trigger_count()
+            first_function_count, first_oid = function_count_and_oid()
+            assert first_trigger_count == 2
+            assert first_function_count == 1
+            if legacy_oid is not None:
+                assert first_oid == legacy_oid
+
+            sync.close_session()
+            sync.engine.dispose(close=True)
+            Singleton._instances.pop((database, database), None)
+            sync = Sync(doc, validate=False)
+            sync.setup()
+            second_function_count, second_oid = function_count_and_oid()
+            assert second_function_count == 1
+            if legacy_oid is not None:
+                assert second_oid == legacy_oid
+            assert trigger_count() == first_trigger_count
+
+            sync.disable_trigger(schema, table)
+            sync.enable_trigger(schema, table)
+
+            listener_conn = pg_base.engine.raw_connection()
+            listener = listener_conn.driver_connection
+            listener.set_session(autocommit=True)
+            listener.cursor().execute(f"LISTEN {database}")
+            with pg_base.engine.begin() as conn:
+                conn.execute(
+                    sa.text(
+                        f"INSERT INTO {qualified_table} (id, name) "
+                        "VALUES (1, 'before')"
+                    )
+                )
+            assert_notification(listener, "INSERT", "new")
+            with pg_base.engine.begin() as conn:
+                conn.execute(
+                    sa.text(
+                        f"UPDATE {qualified_table} "
+                        "SET name = 'after' WHERE id = 1"
+                    )
+                )
+            assert_notification(listener, "UPDATE", "new")
+            with pg_base.engine.begin() as conn:
+                conn.execute(
+                    sa.text(f"DELETE FROM {qualified_table} WHERE id = 1")
+                )
+            assert_notification(listener, "DELETE", "old")
+
+            sync.teardown()
+            torn_down = True
+            assert function_count_and_oid()[0] == 0
+            assert not pg_base.view_exists(MATERIALIZED_VIEW, schema)
+            assert not pg_base.replication_slots(sync.slot_name)
+            assert trigger_count() == 0
+        finally:
+            if listener_conn is not None:
+                listener_conn.close()
+            if sync is not None:
+                if not torn_down:
+                    try:
+                        sync.teardown()
+                    except Exception:
+                        pass
+                sync.close_session()
+                sync.engine.dispose(close=True)
+                Singleton._instances.pop((database, database), None)
+            pg_base.close_session()
+            pg_base.engine.dispose(close=True)
+            drop_database(database)
 
     @pytest.mark.skipif(
         IS_MYSQL_COMPAT,

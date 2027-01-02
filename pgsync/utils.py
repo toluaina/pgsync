@@ -18,6 +18,7 @@ import click
 import requests
 import sqlalchemy as sa
 import sqlparse
+from sqlalchemy.dialects import postgresql
 
 from . import monitor, settings
 from .urls import get_database_url, get_redis_url, get_search_url
@@ -393,6 +394,13 @@ class MutuallyExclusiveOption(click.Option):
         return super(MutuallyExclusiveOption, self).handle_parse_result(
             ctx, opts, args
         )
+
+
+quote_identifier = postgresql.dialect().identifier_preparer.quote_identifier
+
+
+def qualified_name(schema: str, name: str) -> str:
+    return f"{quote_identifier(schema)}.{quote_identifier(name)}"
 
 
 def qname(engine_or_conn, schema: str = None, table: str = None) -> str:

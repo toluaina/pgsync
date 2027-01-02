@@ -3,6 +3,7 @@
 import logging
 import os
 import random
+import re
 import select
 import threading
 import time
@@ -64,7 +65,7 @@ from .settings import (
 )
 from .trigger import CREATE_TRIGGER_TEMPLATE
 from .urls import get_database_url
-from .utils import compiled_query, qname
+from .utils import compiled_query, qname, qualified_name, quote_identifier
 from .view import create_view, DropView, is_view, RefreshView
 
 try:
@@ -78,6 +79,10 @@ except ImportError:
     pass
 
 logger = logging.getLogger(__name__)
+
+TRIGGER_TEMPLATE_NAMES = re.compile(
+    "|".join((re.escape(TRIGGER_FUNC), re.escape(MATERIALIZED_VIEW)))
+)
 
 SSL_MODES = (
     "allow",
@@ -1115,11 +1120,14 @@ class Base(object):
                 ):
 
                     self.drop_triggers(schema, [table])
+                    trigger_name = quote_identifier(f"{schema}_{table}_{name}")
+                    table_name = qualified_name(schema, table)
+                    function_name = qualified_name(schema, TRIGGER_FUNC)
                     queries.append(
-                        f'CREATE TRIGGER "{schema}_{table}_{name}" '
-                        f'AFTER {" OR ".join(tg_op)} ON "{schema}"."{table}" '
+                        f"CREATE TRIGGER {trigger_name} "
+                        f'AFTER {" OR ".join(tg_op)} ON {table_name} '
                         f"FOR EACH {level} EXECUTE PROCEDURE "
-                        f"{schema}.{TRIGGER_FUNC}()",
+                        f"{function_name}()",
                     )
         if join_queries:
             if queries:
@@ -1141,9 +1149,10 @@ class Base(object):
                 continue
             logger.debug(f"Dropping trigger on table: {schema}.{table}")
             for name in ("notify", "truncate"):
+                trigger_name = quote_identifier(f"{schema}_{table}_{name}")
+                table_name = qualified_name(schema, table)
                 queries.append(
-                    f'DROP TRIGGER IF EXISTS "{schema}_{table}_{name}" ON '
-                    f'"{schema}"."{table}"'
+                    f"DROP TRIGGER IF EXISTS {trigger_name} ON {table_name}"
                 )
         if join_queries:
             if queries:
@@ -1163,32 +1172,31 @@ class Base(object):
         )
 
     def create_function(self, schema: str) -> None:
-        self.execute(
-            sa.text(
-                CREATE_TRIGGER_TEMPLATE.replace(
-                    MATERIALIZED_VIEW,
-                    f"{schema}.{MATERIALIZED_VIEW}",
-                ).replace(
-                    TRIGGER_FUNC,
-                    f"{schema}.{TRIGGER_FUNC}",
-                )
-            )
+        replacements = {
+            MATERIALIZED_VIEW: qualified_name(schema, MATERIALIZED_VIEW),
+            TRIGGER_FUNC: qualified_name(schema, TRIGGER_FUNC),
+        }
+        sql = TRIGGER_TEMPLATE_NAMES.sub(
+            lambda match: replacements[match.group(0)],
+            CREATE_TRIGGER_TEMPLATE,
         )
+        self.execute(sa.text(sql))
 
     def drop_function(self, schema: str) -> None:
+        function_name = qualified_name(schema, TRIGGER_FUNC)
         self.execute(
-            sa.text(
-                f'DROP FUNCTION IF EXISTS "{schema}".{TRIGGER_FUNC}() CASCADE'
-            )
+            sa.text(f"DROP FUNCTION IF EXISTS {function_name}() CASCADE")
         )
 
     def disable_trigger(self, schema: str, table: str) -> None:
         """Disable a pgsync defined trigger."""
         for name in ("notify", "truncate"):
+            trigger_name = quote_identifier(f"{schema}_{table}_{name}")
+            table_name = qualified_name(schema, table)
             self.execute(
                 sa.text(
-                    f'ALTER TABLE "{schema}"."{table}" '
-                    f"DISABLE TRIGGER {schema}_{table}_{name}"
+                    f"ALTER TABLE {table_name} "
+                    f"DISABLE TRIGGER {trigger_name}"
                 )
             )
 
@@ -1202,10 +1210,12 @@ class Base(object):
     def enable_trigger(self, schema: str, table: str) -> None:
         """Enable a pgsync defined trigger."""
         for name in ("notify", "truncate"):
+            trigger_name = quote_identifier(f"{schema}_{table}_{name}")
+            table_name = qualified_name(schema, table)
             self.execute(
                 sa.text(
-                    f'ALTER TABLE "{schema}"."{table}" '
-                    f"ENABLE TRIGGER {schema}_{table}_{name}"
+                    f"ALTER TABLE {table_name} "
+                    f"ENABLE TRIGGER {trigger_name}"
                 )
             )
 
